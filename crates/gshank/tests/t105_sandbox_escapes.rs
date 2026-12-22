@@ -1,7 +1,9 @@
 //! The sandbox's escape tests (`docs/check-sandbox.md`, "Tests"): real bwrap, the real `gshank`
 //! binary, throwaway repos whose steps try to get out. Each attempt must fail inside, or the
 //! run must be refused; the same probe run unsandboxed must report each escape, so none of
-//! the attempts passes by not working. They need bwrap and fail without it. Inside a sandbox,
+//! the attempts passes by not working. They need bwrap and a developer's home (the probe looks
+//! for its private folders), so they run only with the host-tests feature, which `gshank check`
+//! turns on; there they fail without bwrap. Inside a sandbox,
 //! where bwrap can't nest, they need `GSHANK_SKIP_ESCAPE_TESTS=1` to be skipped, and say so.
 
 use std::os::unix::process::CommandExt;
@@ -244,6 +246,7 @@ fn probe(sandbox: bool, bus: bool) -> (serde_json::Value, String, Mark) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "host-tests"), ignore = "needs cargo-nextest and bwrap on the host; gshank check turns on host-tests")]
 fn a_step_cannot_get_out_of_the_sandbox() {
     if skip() || namespaces_refused() {
         return;
@@ -256,6 +259,7 @@ fn a_step_cannot_get_out_of_the_sandbox() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "host-tests"), ignore = "needs cargo-nextest and bwrap on the host; gshank check turns on host-tests")]
 fn the_probe_finds_each_escape_when_there_is_no_sandbox() {
     if skip() || namespaces_refused() {
         return;
@@ -329,6 +333,7 @@ fn the_repos_cargo_config_never_steers_the_fetch() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "host-tests"), ignore = "needs cargo-nextest and bwrap on the host; gshank check turns on host-tests")]
 fn a_planted_entry_in_the_crate_cache_refuses_the_fetch() {
     if skip() {
         return;

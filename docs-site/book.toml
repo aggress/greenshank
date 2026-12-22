@@ -1,0 +1,10 @@
+[book]
+title = "Greenshank"
+description = "Build, test and deploy for a few machines of your own, where the target checks your passkey before it changes anything."
+authors = ["the Greenshank authors"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/aggress/greenshank"
+edit-url-template = "https://github.com/aggress/greenshank/edit/main/docs-site/{path}"

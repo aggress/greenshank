@@ -1,0 +1,32 @@
+[package]
+name = "gshank-receive"
+description = "Greenshank's receiver: runs on each deploy target as a forced ssh command; checks a statement against the target's own settings, unpacks the artifact safely, switches releases atomically."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Kept deliberately small: the operator reviews what is installed as root on each target.
+[dependencies]
+gshank-statement.workspace = true
+gshank-core.workspace = true
+gshank-passkey.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tar = "0.4"
+zstd = { version = "0.14", default-features = false }
+blake3 = { version = "1", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false }
+libc = "0.2"
+jiff = "0.2"
+
+[dev-dependencies]
+gshank-passkey = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+# t34 attack tests build hostile archives with the same crates the receiver uses.
+tar = "0.4"
+zstd = { version = "0.14", default-features = false }
+# The attack tests build keys and assertions with these.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+base64 = "0.23"

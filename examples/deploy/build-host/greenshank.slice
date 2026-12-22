@@ -1,0 +1,15 @@
+# Greenshank's release-build and fetch jobs (gshank-build@, gshank-fetch@). A top-level slice, so
+# its weights compete directly with user.slice, where the agents' sessions run: under -.slice a
+# slice's CPU and IO weights only count against its siblings. Builds
+# use idle cores without starving the sessions. No memory ceiling here: with no swap, a soft one
+# stalls a build into a timeout instead of failing it; each job keeps its hard MemoryMax=22G.
+[Unit]
+Description=Greenshank release builds (low priority)
+
+[Slice]
+# Against user.slice, system.slice and machine.slice at 100 each: builds get the idle CPU, and a
+# small share (20 to their 100) only when the others are busy too.
+CPUWeight=20
+# Not enforced while the disk's scheduler is none and io.cost.qos is off. Takes effect once
+# the host enables iocost.
+IOWeight=20

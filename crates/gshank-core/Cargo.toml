@@ -1,0 +1,19 @@
+[package]
+name = "gshank-core"
+description = "Greenshank's shared types: gshank.toml, run records, summaries, exit codes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+# openat2 (RESOLVE_BENEATH): the safe reader for files a step leaves behind.
+libc = "0.2"
+sha2 = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,19 @@
+// /etc/polkit-1/rules.d/50-greenshank.rules: the Greenshank server (user gshank) may start
+// and stop instances of its three build templates (gshank-fetch@, gshank-build@ and, for
+// builds behind a memory lease, gshank-build-heavy@), and nothing else. polkit can't tell a transient unit from a
+// template instance, and can't see what user a transient unit would run as. A transient unit
+// named like a build job is refused by systemd itself, because the template file exists
+// ("already loaded or has a fragment file"): so install this rule only together with the
+// templates, and remove it first on undo. Other transient names don't match the pattern.
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "gshank") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit") || "";
+    var verb = action.lookup("verb") || "";
+    var ok = /^gshank-(fetch|build|build-heavy)@[A-Za-z0-9_-]+\.service$/.test(unit);
+    if (ok && (verb === "start" || verb === "stop")) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

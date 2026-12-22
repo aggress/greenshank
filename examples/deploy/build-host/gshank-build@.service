@@ -1,0 +1,92 @@
+# One Greenshank release-build job, instance = the build's tag (one start per step). Started only by the server (user
+# gshank), through 50-greenshank.rules, which allows exactly these two
+# templates and the start and stop verbs.
+# As gshank-build, with no network: build from the exported source and vendored crates
+# (gshank-fetch's, read-only here), then package the release into the job's folder.
+[Unit]
+Description=Greenshank build job %i
+CollectMode=inactive-or-failed
+# A tag's steps reuse this instance one after another: no start limit.
+StartLimitIntervalSec=0
+# The build disk: without it the job doesn't start, so nothing writes under the empty mount point.
+RequiresMountsFor=/services/greenshank/disk
+
+[Service]
+Type=exec
+User=gshank-build
+Group=gshank-build
+SupplementaryGroups=gshank-work
+UMask=0022
+# Low CPU and IO priority, and a soft memory ceiling (greenshank.slice).
+Slice=greenshank.slice
+ExecStart=/services/greenshank/bin/gshank-server job /services/greenshank/disk/builds/%i/job
+# First, success or failure, no setuid or setgid file of the job's outlives it, and no folder
+# keeps the bit (RestrictSUIDSGID= goes, because its seccomp
+# filter also refuses openat2, which tar uses, and setgid test folders). Inside the job
+# NoNewPrivileges makes the bits grant nothing; this is for anyone outside it. It runs as
+# gshank-build, not root: only the job's own files can carry its bits, so a link swapped in
+# while it runs reaches nothing the job couldn't already change. Folders are made writable
+# first, each before find looks inside it, so no folder mode can keep a file. Only this build's
+# work/: the step's job/ moves next to steps/, the server's alone, so
+# a bit left there reaches no one. Before the result, so the next step waits for it.
+ExecStopPost=-/bin/sh -c '/usr/bin/find /services/greenshank/disk/builds/%i/work -xdev -type d -user gshank-build -exec /usr/bin/chmod u+rwx,ug-s {} ";" ; /usr/bin/find /services/greenshank/disk/builds/%i/work -xdev -type f -user gshank-build -perm /6000 -delete'
+# A folder the job made in job/ is opened to its group (gshank is in it) before job/ moves to
+# steps/, so the server can remove it at prune (no sticky bit kept). As gshank-build, each folder before
+# find looks inside it. Before the result, so the next step waits for it.
+ExecStopPost=-/bin/sh -c '/usr/bin/find /services/greenshank/disk/builds/%i/job -xdev -type d -user gshank-build -exec /usr/bin/chmod u+rwx,g+rwx,a-t {} ";"'
+# Then as root ("+"), after every process of the job has been killed, into a folder the job
+# can't write: so the job can't fake its own result. Appended: the server takes the Nth line for
+# the tag's Nth start (both templates share the file), so every start leaves exactly one.
+# systemd 259 runs even "+" commands in the job's mount namespace, so results/ is bound in below;
+# each file is root:gshank 0640, so a job can't read another build's verdicts either.
+ExecStopPost=+/bin/sh -c 'umask 027; echo "$$EXIT_STATUS $$SERVICE_RESULT" >> /services/greenshank/results/%i && chown root:gshank /services/greenshank/results/%i'
+# The cleanup above runs within this (and the wait for SIGTERM too, before it): longer than the
+# 90 s default for a job that filled its folders, short of the server's own 2-minute margin
+# overrun by much.
+TimeoutStopSec=5min
+# The longest job a unit may run is the test step (test_minutes allows up to 180), so the
+# ceiling sits above it: systemd kills a runaway unit and reports SERVICE_RESULT=timeout.
+RuntimeMaxSec=3h30min
+# Size it to the largest project's tests, below the host's memory. A runaway job is killed, not the host.
+MemoryMax=22G
+MemorySwapMax=0
+# No network device, and none of the host's sockets either: AF_UNIX
+# sockets in the file system survive PrivateNetwork (resolved's varlink, D-Bus, tailscaled, snapd
+# in /run, cups and hwctl under /var/snap, often 0666: a way to resolve names, or reach
+# out, without a network). A job gets an empty /run, no /var/snap, no socket families beyond
+# these four (glibc's getaddrinfo needs netlink), its own process namespace (so two builds at
+# once can't see or reach into each other through /proc), no capabilities and no IPC with the
+# host. ProcSubset=pid is left out: it hides /proc/meminfo, stat and cpuinfo, which sysinfo,
+# DuckDB and Polars read.
+PrivateNetwork=yes
+TemporaryFileSystem=/run
+InaccessiblePaths=-/var/snap
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivatePIDs=yes
+ProtectProc=invisible
+PrivateIPC=yes
+CapabilityBoundingSet=
+RestrictRealtime=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# PrivateDevices binds the host's /dev/shm in: a private one instead, and no IPC object of the
+# job's user outlives the unit.
+TemporaryFileSystem=/dev/shm:mode=1777
+RemoveIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Only its own build: an empty, read-only /services/greenshank
+# holding the programs, the owner's policy and this build's folder, so no other build (running or
+# kept), no finished step, and none of db/, keys/, artifacts/, cargo/, mirrors/ or repo-keys/
+# exists in a job.
+TemporaryFileSystem=/services/greenshank:ro
+BindReadOnlyPaths=/services/greenshank/bin /services/greenshank/deny.toml -/services/greenshank/advisories
+BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/results

@@ -1,0 +1,21 @@
+[package]
+name = "gshank-table"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Greenshank's peer-table format: the rules of a mesh peer table and the statements that approve it"
+repository.workspace = true
+publish = false
+
+# Exact versions: the peers parse the same table with their own copy of these rules, and every
+# parser must read a table alike.
+[dependencies]
+base64 = "=0.23.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+sha2 = "=0.11.1"
+toml = { version = "=1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+
+[features]
+# The tests' helpers (tables, keys, a mesh), for crates that use this one.
+testkit = []

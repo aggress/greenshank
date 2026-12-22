@@ -1,0 +1,11 @@
+$ cargo fmt --all --check
+Diff in /repo/src/lib.rs:5:1:
+-    x+1
++    x + 1
+Diff in /repo/src/lib.rs:5:5:
+-    x+1
++    x + 1
+Diff in /repo/src/main.rs:3:9:
+-let v =
+-    1;
++let v = 1;

@@ -1,0 +1,59 @@
+# One Greenshank fetch job, instance = the operation's tag (one start per step). Started only by the server (user
+# gshank), through 50-greenshank.rules, which allows exactly these two
+# templates and the start and stop verbs.
+# As gshank-fetch, with network: fetch branches and tags, export a commit, vendor crates.
+# No repo code runs here (no hooks, no git config, no rustc wrappers: see build.rs).
+[Unit]
+Description=Greenshank fetch job %i
+CollectMode=inactive-or-failed
+# A tag's steps reuse this instance one after another: no start limit.
+StartLimitIntervalSec=0
+# The build disk: without it the job doesn't start, so nothing writes under the empty mount point.
+RequiresMountsFor=/services/greenshank/disk
+
+[Service]
+Type=exec
+User=gshank-fetch
+Group=gshank-fetch
+SupplementaryGroups=gshank-work
+UMask=0022
+# Low CPU and IO priority, and a soft memory ceiling (greenshank.slice).
+Slice=greenshank.slice
+ExecStart=/services/greenshank/bin/gshank-server job /services/greenshank/disk/builds/%i/job
+# A folder the job made in job/ is opened to its group (gshank is in it) before job/ moves to
+# steps/, so the server can remove it at prune (no sticky bit kept). As gshank-fetch, each folder before
+# find looks inside it. Before the result, so the next step waits for it.
+ExecStopPost=-/bin/sh -c '/usr/bin/find /services/greenshank/disk/builds/%i/job -xdev -type d -user gshank-fetch -exec /usr/bin/chmod u+rwx,g+rwx,a-t {} ";"'
+# Then as root ("+"), after every process of the job has been killed, into a folder the job
+# can't write: so the job can't fake its own result. Appended: the server takes the Nth line for
+# the tag's Nth start (both templates share the file), so every start leaves exactly one.
+# systemd 259 runs even "+" commands in the job's mount namespace, so results/ is bound in below;
+# each file is root:gshank 0640, so a job can't read another build's verdicts either.
+ExecStopPost=+/bin/sh -c 'umask 027; echo "$$EXIT_STATUS $$SERVICE_RESULT" >> /services/greenshank/results/%i && chown root:gshank /services/greenshank/results/%i'
+RuntimeMaxSec=2h
+PrivateNetwork=no
+# Its own process namespace, as gshank-build's: two fetch jobs at once (an audit during a
+# build) can't reach each other through /proc/<pid>/root.
+PrivatePIDs=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# PrivateDevices binds the host's /dev/shm in: a private one instead, and no IPC object of the
+# job's user outlives the unit.
+TemporaryFileSystem=/dev/shm:mode=1777
+RemoveIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Only its own operation, plus the mirrors, the crate cache and
+# the deploy keys it owns: an empty, read-only /services/greenshank otherwise, so no other build,
+# no finished step, and none of db/, keys/ or artifacts/ exists in a job.
+TemporaryFileSystem=/services/greenshank:ro
+BindReadOnlyPaths=/services/greenshank/bin /services/greenshank/deny.toml -/services/greenshank/advisories -/services/greenshank/repo-keys
+BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/disk/cargo /services/greenshank/disk/mirrors /services/greenshank/results

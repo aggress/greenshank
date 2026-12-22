@@ -1,0 +1,50 @@
+# Greenshank's server. Install root-owned at /etc/systemd/system/gshank-server.service.
+# Nothing builds here (releases come from the build host over ssh), and nothing reads a home
+# folder.
+[Unit]
+Description=Greenshank server (CLI socket, SQLite, audit log)
+After=network.target
+
+[Service]
+Type=exec
+User=gshank
+# /run/greenshank is created gshank:gshank-cli, mode 0750: only members of gshank-cli
+# (the operator, and any agent account allowed to) can reach the socket at all, and server.toml then
+# decides roles. UMask keeps everything else the server writes private to it.
+Group=gshank-cli
+RuntimeDirectory=greenshank
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/services/greenshank/bin/gshank-server /services/greenshank/server.toml
+Restart=on-failure
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Hidden: the owner-home check reads 0 here; it belongs on the host where agents run.
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# /run/gshank (the web socket's folder) comes from tmpfiles; if it's missing, the unit refuses to start.
+# /services/greenshank/mesh holds the mesh's latest seq, outside the backup set.
+ReadWritePaths=/services/greenshank/db /services/greenshank/artifacts /services/greenshank/metrics /services/greenshank/mesh /run/gshank
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# AF_INET/6 for ssh to the build host and to targets (the ssh child inherits this); nothing else.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

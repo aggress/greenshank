@@ -1,0 +1,46 @@
+# /services/greenshank-receive/envs.toml on a target machine: root:root 0644.
+#
+# The receiver reads this file on every request. Only root can change it, so a build host,
+# a release or an agent can never widen what a deploy may do here. One [env.<name>] table
+# per app this machine runs; `gshank deploy <name>` on the server names one of them.
+#
+# This example is one gated env: a web app called "shop", running as its own account and
+# restarted by one systemd unit. Change every value to your own machine and app.
+
+# This machine's name. Every approval names the machine it is for, and the receiver refuses
+# an approval made for another one.
+host = "web1"
+
+[env.shop]
+# The app's name: releases of this project are the only ones this env takes.
+app = "shop"
+# The app's folder. Releases go in <app_dir>/releases, and <app_dir>/current points at the
+# running one. Make it root:<app_user> 0751, with releases/ root:root 0755.
+app_dir = "/services/shop"
+# The account the app runs as. Make it yourself, before the first deploy.
+app_user = "shop"
+# The only units the receiver may stop and start for this env, in order.
+units = ["shop.service"]
+
+# A gated env: every deploy, lock and unlock needs the approver's passkey touch, which
+# this machine checks itself against the keys below. With `gated = false` the build host
+# alone may deploy; use that only for a machine where a bad release costs nothing.
+gated = true
+# The passkeys whose touch approves a deploy here. Set up and start the server first, then
+# register a passkey on its web page's Passkeys page: it shows the line to paste here
+# (es256: and the key's public half).
+passkeys = ["es256:PASTE-THE-KEY-FROM-THE-PASSKEYS-PAGE"]
+# The web UI's address, exactly as the browser shows it. A passkey touch is bound to this
+# site, so a touch made on any other site is refused.
+origin = "https://greenshank.example.com"
+
+# Optional: files to snapshot before each deploy and restore if the new release fails its
+# health check (files only, never folders).
+state = ["/services/shop/data/shop.db"]
+# Optional: no deploy runs in these windows (a time zone name, or UTC).
+quiet_hours = ["08:00 Europe/London - 09:30 Europe/London"]
+# Optional: how long each restarted unit must stay up before the deploy counts as done
+# (default "60s", at most "10m").
+settle = "60s"
+# Optional: paths Greenshank never reads or writes, such as the app's secrets.
+secret_paths = ["/services/shop/secrets/"]

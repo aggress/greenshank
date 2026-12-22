@@ -1,0 +1,32 @@
+[package]
+name = "gshank"
+description = "Greenshank: CI/CD for the approver's Rust projects. v0 is the local agent loop, `gshank check`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gshank"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
+blake3 = { version = "1", default-features = false, features = ["std"] }
+gshank-core.workspace = true
+gshank-parse.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+# Open flags for the heavy lock (O_CLOEXEC, O_NOFOLLOW).
+libc = "0.2"
+
+[features]
+# Tests that need the host (cargo-nextest, bwrap): on in `gshank check` (gshank.toml), off in
+# the release build's sandbox, where they show as ignored.
+host-tests = []
+
+[dev-dependencies]
+tempfile.workspace = true

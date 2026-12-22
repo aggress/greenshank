@@ -1,0 +1,25 @@
+# Greenshank's cargo deny policy for every release build. Install root-owned at
+# /services/greenshank/deny.toml and point [build] deny_config at it. The repo's own deny.toml
+# is never used: a repo can't relax the rules it is checked against.
+
+[advisories]
+# Every known security advisory fails the build (cargo deny's default). Withdrawn ("yanked")
+# crates can't be checked offline, so that check is off; Dependabot or `cargo deny` in the
+# project's own checks covers it.
+yanked = "allow"
+# An unmaintained crate isn't a vulnerability, so it doesn't fail a release.
+# Each project keeps those notices in its own cargo deny run and tracks the move as debt.
+unmaintained = "none"
+# Refuse to check against a database more than a week old. It is refreshed every build; the
+# server also keeps its own record of the last good refresh and refuses past 7 days, because a
+# failed refresh can make the database look new to cargo deny.
+maximum-db-staleness = "P7D"
+
+[bans]
+# Two versions of one crate are common and harmless; listed in the log, not refused.
+multiple-versions = "allow"
+
+[sources]
+# Only crates.io: no other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"

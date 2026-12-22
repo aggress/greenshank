@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="3" skipped="0" failures="1" errors="0" uuid="ca0ede2b-1f87-475b-a521-21e3856ce9e3" timestamp="2026-10-09T22:44:19.657+01:00" time="0.019">
+    <testsuite name="demo" tests="3" skipped="0" errors="0" failures="1">
+        <testcase name="tests::it_works" classname="demo" timestamp="2026-10-09T22:44:19.657+01:00" time="0.005"/>
+        <testcase name="more::flaky" classname="demo" timestamp="2026-10-09T22:44:19.664+01:00" time="0.005">
+            <flakyFailure timestamp="2026-10-09T22:44:19.657+01:00" time="0.006" message="thread &apos;more::flaky&apos; (1926036) panicked at src/lib.rs:23:60" type="test failure with exit code 101">thread &apos;more::flaky&apos; (1926036) panicked at src/lib.rs:23:60:
+first time fails
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+test more::flaky ... FAILED
+
+failures:
+
+failures:
+    more::flaky
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;more::flaky&apos; (1926036) panicked at src/lib.rs:23:60:
+first time fails
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </flakyFailure>
+        </testcase>
+        <testcase name="more::fails" classname="demo" timestamp="2026-10-09T22:44:19.657+01:00" time="0.006">
+            <failure message="thread &apos;more::fails&apos; (1926037) panicked at src/lib.rs:20:56" type="test failure with exit code 101">thread &apos;more::fails&apos; (1926037) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</failure>
+            <rerunFailure timestamp="2026-10-09T22:44:19.664+01:00" time="0.005" message="thread &apos;more::fails&apos; (1926040) panicked at src/lib.rs:20:56" type="test failure with exit code 101">thread &apos;more::fails&apos; (1926040) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+some output line
+test more::fails ... FAILED
+
+failures:
+
+failures:
+    more::fails
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;more::fails&apos; (1926040) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </rerunFailure>
+            <rerunFailure timestamp="2026-10-09T22:44:19.670+01:00" time="0.005" message="thread &apos;more::fails&apos; (1926043) panicked at src/lib.rs:20:56" type="test failure with exit code 101">thread &apos;more::fails&apos; (1926043) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+some output line
+test more::fails ... FAILED
+
+failures:
+
+failures:
+    more::fails
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;more::fails&apos; (1926043) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </rerunFailure>
+            <system-out>
+running 1 test
+some output line
+test more::fails ... FAILED
+
+failures:
+
+failures:
+    more::fails
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+</system-out>
+            <system-err>
+thread &apos;more::fails&apos; (1926037) panicked at src/lib.rs:20:56:
+assertion `left == right` failed: deliberate
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+        </testcase>
+    </testsuite>
+</testsuites>

@@ -1,0 +1,4 @@
+# The toolchain gshank checks with; a check's sandbox refuses another one.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

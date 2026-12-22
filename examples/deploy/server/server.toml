@@ -1,0 +1,64 @@
+# /services/greenshank/server.toml: owned by root, mode 0644. The operator edits it by hand.
+# Agents can't give themselves a role: they can't write this file.
+
+socket = "/run/greenshank/cli.sock"   # the folder's group decides who can connect
+db = "/services/greenshank/db/greenshank.db"
+artifacts = "/services/greenshank/artifacts"   # <blake3 hex>.tar.zst, written by release builds
+metrics = "/services/greenshank/metrics/greenshank.prom"   # optional; absent, the server writes no
+                                                          # metrics of its own. Linked from
+                                                          # node_exporter's textfile folder
+# agent_user = "agent"                # optional, default "agent": the agents' Linux user, for the owner-home check
+
+[build]                               # where release builds work
+mirrors = "/services/greenshank/disk/mirrors"     # the build disk
+builds = "/services/greenshank/disk/builds"       # one folder per build; a job sees only its own
+steps = "/services/greenshank/disk/steps"         # finished steps, the server's alone
+cargo_home = "/services/greenshank/disk/cargo"
+toolchain = "/opt/rust/rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin"
+                                      # root-owned cargo and rustc: the toolchain itself, never
+                                      # rustup's stand-ins (they obey a repo's rust-toolchain.toml)
+results = "/services/greenshank/results"   # root-owned; the units record each job's result here
+poll_minutes = 5                      # look for new release tags this often (gshank project tags NAME "v*")
+cargo_deny = "/services/greenshank/bin/cargo-deny"   # security advisories checked on every release
+deny_config = "/services/greenshank/deny.toml"    # the policy, root-owned; never the repo's own
+# fetch_hosts = ["github.com"]      # hosts a release may fetch third-party files from; empty
+                                    # (the default) means fetching is off: a release that asks for
+                                    # it fails with a clear message. Plain DNS names only.
+# fetch_max_mb = 200                # the largest fetched file, in MiB (default 200)
+# fetch_keys = { mykey = "/services/greenshank/keys/mykey.gpg" }   # upstream signing-key name →
+                                    # root-owned GPG keyring; a signed fetch is refused unless its
+                                    # key is listed here
+# repo_keys = "/services/greenshank/repo-keys"      # private repos over ssh: <dir>/<project> keys
+                                    # and <dir>/known_hosts, gshank-fetch's, 0700
+# zigbuild = "/services/greenshank/bin/cargo-zigbuild"   # aarch64 releases; both zigbuild and
+# zig = "/opt/zig/lib/python3.x/site-packages/ziglang/zig"         # zig, or neither
+
+[ssh]                                 # how the server reaches each target's receiver
+key = "/services/greenshank/keys/receiver_ed25519"
+known_hosts = "/services/greenshank/keys/known_hosts"   # pinned target host keys only
+user = "gshank-recv"
+# addresses = { build1 = "192.0.2.20" }   # name → "address" or "address:port", where a machine's
+                                          # name alone won't do; host keys stay pinned by name
+
+[users]                               # Linux user name = role; anyone else is refused
+alice = "owner"                       # the operator
+# agent = "agent"                     # agents with their own Linux user
+# agent-web = { role = "agent", projects = ["web"] }   # only these projects'
+#                                     # builds and deploys, and nothing else
+
+[web]                                 # the web UI. Without this table the server
+                                      # has no web UI at all: no passkeys page, no approvals.
+socket = "/run/gshank/web.sock"       # mode 0660; its group decides who can reach it. The folder
+                                      # comes from greenshank-tmpfiles.conf.
+socket_group = "gshank-web"           # a system group holding only nginx's worker user
+origin = "https://greenshank.example.com"   # exactly the web address; passkeys are tied to it
+approver = "alice"                    # the one sign-in user (the proxy's Remote-User) allowed in
+# theme_dir = "/etc/greenshank/theme"  # optional: a theme kit (kit.css, kit-theme.js, kit.js,
+                                      # fonts/, birds/ with greenshank.svg), read at start and
+                                      # served under /theme/. Unset: the built-in plain look.
+# house_apps = "/etc/greenshank/theme-apps.js"  # optional, beside a theme kit: its switcher's
+                                      # list of apps, served at /theme/apps.js, read on each
+                                      # request. Unset: no switcher.
+# every_session_projects = ["greenshank"]  # projects whose release replaces a tool every
+                                      # agent session runs; their approval pages say so.
+                                      # Unset: none.

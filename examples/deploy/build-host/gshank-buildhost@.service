@@ -1,0 +1,51 @@
+# One build-host connection: `gshank-server build-host` as gshank, the connection as
+# stdin and stdout, errors to the journal (never into the reply). The server unit's sandbox,
+# without its RuntimeDirectory or Group (which would remove the live CLI socket's folder each
+# time an instance stops). Only the build disk's builds/ and steps/, and artifacts, are writable;
+# the rest of /services/greenshank is hidden, so db/, keys/ and every db.pre-* copy stay out of reach.
+[Unit]
+Description=Greenshank build host connection
+CollectMode=inactive-or-failed
+# The build disk: without it the build host doesn't start.
+RequiresMountsFor=/services/greenshank/disk
+
+[Service]
+Type=exec
+User=gshank
+UMask=0077
+ExecStart=/services/greenshank/bin/gshank-server build-host /services/greenshank/build-host.toml
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# A release build's own limit (3h30min) plus the transfer.
+RuntimeMaxSec=4h
+KillMode=mixed
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+TemporaryFileSystem=/services/greenshank
+BindReadOnlyPaths=/services/greenshank/bin /services/greenshank/build-host.toml /services/greenshank/deny.toml -/services/greenshank/advisories /services/greenshank/results /services/greenshank/disk/mirrors /services/greenshank/disk/cargo
+# The disk as one mount, so a finished step moves from builds/ to steps/ by rename (two bind
+# mounts are two mount points: EXDEV); the caches read-only on top.
+BindPaths=/services/greenshank/disk /services/greenshank/artifacts
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# AF_UNIX for systemctl (starting the build units) and the connection; no network of its own.
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

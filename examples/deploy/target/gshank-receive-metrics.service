@@ -1,0 +1,15 @@
+# Rewrites the receiver's metrics each minute, so a hand-made freeze, a lapsed lock or a
+# deploy stuck halfway shows up even when nothing is deployed. Installed by the operator with
+# the receiver.
+[Unit]
+Description=Greenshank receiver metrics
+
+[Service]
+Type=oneshot
+User=gshank-recv
+ExecStart=/services/greenshank-receive/bin/gshank-receive metrics
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/services/greenshank-receive/metrics

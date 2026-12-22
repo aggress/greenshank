@@ -1,0 +1,9 @@
+[package]
+name = "gshank-statement"
+description = "Greenshank's canonical deploy, lock and unlock statements: one strict parser shared by the server and every target. No dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

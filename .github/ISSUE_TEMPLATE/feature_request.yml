@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a feature. Features are agreed here before any code is written.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you're trying to do, and why Greenshank makes it hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: How it would work, including any new config keys or commands.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways you considered, including tools that already do this.
+  - type: checkboxes
+    id: nongoals
+    attributes:
+      label: Non-goals
+      options:
+        - label: I checked that this isn't one of the README's non-goals.
+          required: true

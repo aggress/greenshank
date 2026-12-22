@@ -1,0 +1,477 @@
+/* Greenshank's own styles, on top of a theme kit (theme_dir, or the built-in plain look).
+   The kit draws the shell, the type, the islands, the badges and the
+   timeline; this file adds what Greenshank needs that the kit has no class for, using only the
+   kit's tokens. The look is the mock the approver signed off. Nothing here may be inline:
+   the page's CSP is style-src 'self'. */
+
+/* ---------- Greenshank's names for the kit's tokens ---------- */
+:root {
+  --surface-2: var(--recessed);
+  --hover: var(--recessed);
+  --line-strong: var(--control-line);
+  --field-line: var(--control-line);
+  --muted: var(--ink-2);
+  --faint: var(--ghost);
+  --good-weak: var(--good-soft);
+  --warn-weak: var(--warn-soft);
+  --bad-weak: var(--bad-soft);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+  --r-lg: var(--radius-lg);
+  --fs-h1: 26px;
+  color-scheme: light;
+  accent-color: var(--accent);
+}
+html[data-theme="dark"] { color-scheme: dark; }
+
+/* ---------- Base ---------- */
+html { -webkit-text-size-adjust: 100%; }
+body { overflow-x: hidden; caret-color: var(--accent); }
+::selection { background: var(--good-soft); color: var(--ink); }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: var(--fs-h1); line-height: 1.25; font-weight: 500; letter-spacing: -0.02em; text-wrap: balance; }
+a { color: var(--ink); text-underline-offset: 2px; }
+.mono { font-size: 0.93em; }
+.next-lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.run-line { display: block; margin: 8px 0 0; padding: 10px 12px; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; background: var(--recessed); border-radius: var(--radius-card); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
+/* A command with its Copy button (app.js copyable): the command takes the width, the button sits at its right. */
+.cmd { display: flex; gap: 8px; align-items: stretch; margin: 8px 0 0; }
+.cmd .run-line { margin: 0; flex: 1; min-width: 0; }
+.cmd .copy { flex: none; min-width: 76px; }
+@media (max-width: 35em) {
+  .cmd { flex-direction: column; align-items: flex-end; }
+  .cmd .run-line { align-self: stretch; }
+}
+.num, time, .hash, .kv dd { font-variant-numeric: tabular-nums; }
+.nobr { white-space: nowrap; }
+.muted { color: var(--ink-2); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Skip link: hidden until a keyboard user tabs onto it. */
+.skip:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip:focus { position: absolute; z-index: 100; top: 8px; left: 8px; padding: 8px 12px; border-radius: var(--radius); background: var(--surface); color: var(--ink); box-shadow: 0 0 0 2px var(--focus); }
+#content:focus { outline: 0; }
+.i { width: 16px; height: 16px; flex: none; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------- The shell's extras ---------- */
+.house-brand-link > span { font-weight: 500; }
+.house-brand-link:hover, .house-nav-tab:hover { text-decoration: none; }
+.house-bottom-nav .i { width: 20px; height: 20px; }
+.house-bnav-btn { text-decoration: none; }
+.house-bnav-btn > span { display: inline-flex; align-items: center; }
+/* The phone's More panel (Mesh, Passkeys, who is signed in), opened from the bottom nav. */
+.more {
+  inset: auto max(8px, env(safe-area-inset-right)) calc(66px + env(safe-area-inset-bottom)) auto; margin: 0;
+  min-width: 220px; padding: 6px; border: 1px solid var(--control-line); border-radius: var(--radius-popover);
+  background: var(--surface); color: var(--ink);
+}
+.more ul { margin: 0; padding: 0; list-style: none; }
+.more a { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: var(--radius); color: var(--ink); text-decoration: none; }
+.more a:hover { background: var(--recessed); }
+.more a[aria-current="page"] { background: var(--recessed); font-weight: 500; }
+.more .i { width: 18px; height: 18px; color: var(--ink-2); }
+.more p { margin: 6px 0 0; padding: 8px 10px 4px; border-top: 1px solid var(--line); font-size: 13px; color: var(--ink-2); }
+.more p strong { color: var(--ink); font-weight: 500; }
+.house-version-foot .mono { font-size: 12px; }
+
+/* ---------- Page heads and sections ---------- */
+.house-head .house-sub { max-width: 66ch; }
+.narration { font-size: 15px; text-wrap: pretty; }
+.narration strong { color: var(--ink); font-weight: 500; }
+.intro { margin: -8px 0 24px; max-width: 66ch; text-wrap: pretty; }
+.gs-listed { margin-bottom: 28px; min-width: 0; }
+.gs-listed > .house-eyebrow:first-child { margin-top: 0; }
+.house-eyebrow a { color: var(--ink); }
+/* A commit in a label keeps its case: 3b81e0c, not 3B81E0C. */
+.house-eyebrow .mono { text-transform: none; font-size: 1em; }
+.count { font-variant-numeric: tabular-nums; }
+.stack > * + * { margin-top: 24px; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+
+/* ---------- Needs you ---------- */
+.needs-item h2 .mono { font-size: 0.95em; }
+.needs-item .house-prose-block { min-width: 0; overflow-wrap: anywhere; }
+.needs-item .house-actions { align-self: center; }
+.gs-tags { margin-top: 8px !important; }
+.newer { font-size: 13px; color: var(--warn); margin: 6px 0 0; overflow-wrap: anywhere; }
+
+/* ---------- Machines ---------- */
+.house-machine-row > div { min-width: 0; overflow-wrap: anywhere; }
+.house-machine-row .mono.house-muted { font-size: 12.5px; }
+.env-live .mono { font-weight: 500; }
+.env-live small, .house-machine-status small { font-size: 12.5px; }
+.house-machine-status .house-badge { white-space: normal; text-align: left; }
+.house-tl { min-width: 0; }
+.house-tl-node { min-width: 0; max-width: 140px; }
+.house-tl-node b { font-weight: 600; }
+.gs-tl-none { font-size: 13px; }
+
+/* ---------- Panels: the kit's islands, on the detail pages ---------- */
+.panel { background: var(--surface); border-radius: var(--radius-lg); min-width: 0; }
+.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; padding: 18px 22px 6px; }
+.panel-head h2 { font-size: 17px; font-weight: 500; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.panel-head h2 .muted { font-weight: 400; font-size: 14px; }
+.panel-head .aside { font-size: 13px; color: var(--ink-2); }
+.panel-head a.aside { color: var(--accent); min-height: 32px; display: inline-flex; align-items: center; }
+.panel-body { padding: 10px 22px 18px; }
+.panel-body > * + * { margin-top: 10px; }
+.panel > .rows, .panel > .empty-note { padding: 0 22px 8px; }
+
+/* ---------- Buttons ---------- */
+.house-btn { text-decoration: none; white-space: nowrap; }
+.house-btn.danger-text { color: var(--bad); }
+.house-btn[disabled] { opacity: 0.45; cursor: not-allowed; }
+.linkbtn { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font-size: 13px; font-weight: 500; min-height: 32px; }
+.linkbtn:hover { text-decoration: underline; text-underline-offset: 2px; }
+
+/* ---------- Status: the kit's badges ---------- */
+.status { white-space: nowrap; }
+.tag { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: var(--radius-chip); background: var(--recessed); font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.tag.warn { background: var(--warn-soft); color: var(--warn); }
+
+/* ---------- Rows in a list: a status, the words, a time on the right ---------- */
+.rows { list-style: none; margin: 0; padding: 0; }
+.gs-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 4px 14px; align-items: baseline; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.gs-row small { display: block; color: var(--ink-2); font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
+.gs-row .gs-when { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); white-space: nowrap; text-align: right; }
+.gs-row .gs-extra { grid-column: 2 / -1; }
+.gs-row .status { white-space: normal; }
+.gs-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px 40px; }
+/* Rows that aren't a deploy, build or root step (passkeys, locks): the same lines, no grid. */
+.rows > li:not(.gs-row) { padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 14px; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 14px; align-items: baseline; }
+.rows .what { font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.rows .what a { color: var(--ink); text-decoration: none; }
+.rows .what small { font-weight: 400; }
+.rows .what code { font-family: var(--font-mono); font-size: 12px; color: var(--bad); }
+.rows > li:not(.gs-row) time { color: var(--ink-2); font-size: 12px; font-family: var(--font-mono); text-align: right; white-space: nowrap; }
+.rows .cancel, .rows .rm { grid-column: 1 / -1; }
+/* A deploy, build or root step row opens anywhere you tap: its one link is
+   stretched over the row, so it stays a single link for keyboards and screen readers. The cancel
+   form sits above it. */
+.rows li.go { position: relative; }
+.rows li.go .what a::after { content: ""; position: absolute; inset: 0; }
+@media (hover: hover) { .rows li.go:hover .what a { text-decoration: underline; } }
+.rows li.go .what a:focus-visible { outline: 0; }
+.rows li.go:has(.what a:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.rows li.go .cancel { position: relative; z-index: 1; }
+.rows .rm-ask { min-height: 44px; min-width: 44px; text-align: left; }
+.rows li.removed .what { color: var(--ink-2); text-decoration: line-through; text-decoration-thickness: 1px; }
+.rows .rm-confirm { margin-top: 8px; }
+.rows .rm-confirm p { margin: 0 0 10px; }
+.empty-note { padding: 12px 0; font-size: 14px; }
+.locks { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 14px; }
+.house-feed-row { align-items: center; }
+.house-feed-row > span { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* ---------- Detail heads: the kit's page head, the state's badge on the right ---------- */
+.house-crumbs { margin-top: -10px; }
+.ap-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; row-gap: 8px; align-items: end; padding-bottom: 16px; margin-bottom: 24px; border-bottom: 1px solid var(--line); }
+.ap-head > * { grid-column: 1; min-width: 0; max-width: 100%; }
+.ap-head > .status { grid-column: 2; grid-row: 1 / span 2; align-self: end; justify-self: end; }
+.ap-head h1 { overflow-wrap: anywhere; }
+.ap-head h1 .mono { font-size: 0.9em; }
+.ap-head h1 .i { width: 20px; height: 20px; color: var(--ink-2); vertical-align: -2px; margin: 0 2px; }
+.ap-head .ident { color: var(--ink-2); font-size: 13px; margin: 0; }
+.ap-head .newer { margin: 0; }
+.ap-head > p { color: var(--ink-2); font-size: 14px; max-width: 72ch; }
+.ap-head > .block, .ap-head > .warn-box { grid-column: 1 / -1; }
+@media (max-width: 640px) {
+  /* House rule: on phones the top bar is the bird, its chevron and two icon buttons;
+     the name stays the link's accessible name (aria-label). */
+  .house-brand-link > span { display: none; }
+  .ap-head { grid-template-columns: minmax(0, 1fr); }
+  .ap-head > .status { grid-column: 1; grid-row: auto; justify-self: start; }
+}
+
+/* ---------- Approve: the kit's two columns ---------- */
+.ap-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 32px; align-items: start; margin-bottom: 24px; }
+.ap-main { display: grid; gap: 24px; min-width: 0; }
+.ap-side { position: sticky; top: 76px; display: grid; gap: 16px; min-width: 0; }
+
+/* Blocks inside the head (root files, notes) and inside folds. */
+.block h2 { font-size: 14px; font-weight: 500; margin-bottom: 8px; display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; }
+.block h2 .muted { font-weight: 400; font-size: 13px; }
+.ap-head > .block { background: var(--surface); border-radius: var(--radius-lg); padding: 18px 22px; font-size: 14px; }
+
+/* The flags: the kit's gate island (what to read before approving); "Routine" when nothing is. */
+.warn-box { padding: 14px 18px; border-radius: var(--radius-lg); background: var(--surface); border-left: 3px solid var(--warn); color: var(--ink); font-size: 14px; }
+.warn-box > div + div { margin-top: 6px; }
+.warn-box b, .warn-box strong { font-weight: 600; }
+
+/* Diffs: root files and shipped files, as the kit's code block with coloured lines. */
+.diff { border-radius: var(--radius-card); overflow: hidden; background: var(--recessed); margin-top: 6px; }
+.diff pre { margin: 0; padding: 10px 0; font: 400 12.5px/1.6 var(--font-mono); overflow-x: auto; }
+.diff .ln { display: block; padding: 0 14px 0 34px; text-indent: -20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff .ln::before { content: attr(data-s); display: inline-block; width: 20px; text-indent: 0; color: var(--ghost); user-select: none; }
+.diff .add, .diff .add::before { color: var(--good); }
+.diff .del, .diff .del::before { color: var(--bad); }
+.gs-add { color: var(--good); }
+.gs-del { color: var(--bad); }
+
+/* The folded detail: the kit's details islands, each opening in place. */
+.folds { padding: 4px 0; }
+.folds > details + details, .folds > * + details, .folds > details + * { border-top: 1px solid var(--line); }
+.folds > .block { padding: 14px 22px; }
+details.stmt summary, details.fetch summary {
+  list-style: none; cursor: pointer; display: block; min-height: 44px;
+  padding: 12px 22px 12px 46px; text-indent: -24px; font-size: 14px; font-weight: 500; color: var(--ink); line-height: 20px;
+}
+details.stmt summary::-webkit-details-marker, details.fetch summary::-webkit-details-marker { display: none; }
+@media (hover: hover) { details.stmt summary:hover, details.fetch summary:hover { background: var(--recessed); } }
+details.stmt summary .chev, details.fetch summary .chev { margin-right: 8px; color: var(--ink-2); }
+@media (prefers-reduced-motion: no-preference) { details.stmt summary .chev, details.fetch summary .chev { transition: transform .15s ease; } }
+details.stmt[open] summary .chev, details.fetch[open] summary .chev { transform: rotate(90deg); }
+details.stmt > p, details.stmt > .block { margin: 0 22px 10px; font-size: 13px; }
+details.stmt > p { color: var(--ink-2); }
+details.stmt > .block h2 { font-size: 13px; color: var(--ink-2); font-weight: 500; }
+/* A mesh table's changed lines (a long policy line ran out of its panel). Each
+   wraps inside the box, continuing under its text, so the +/- column stays clear. */
+pre.mesh-diff { margin: 8px 0 0; font: 400 12.5px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+pre.mesh-diff .dl { display: inline-block; padding-left: 2ch; text-indent: -2ch; max-width: 100%; }
+details.stmt pre {
+  margin: 0 22px 14px; padding: 14px; border-radius: var(--radius-card); background: var(--recessed);
+  font: 400 12.5px/1.55 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+details.stmt .diff pre { margin: 0; padding: 10px 0; border-radius: 0; background: none; }
+details.fetch > table { margin: 0 22px 14px; width: calc(100% - 44px); }
+.side-panel details.stmt { border-top: 1px solid var(--line); }
+
+/* The commits: the kit's feed rows. */
+.commits { list-style: none; margin: 0; padding: 0; }
+.commits li { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; align-items: baseline; }
+.commits li:last-child { border-bottom: 0; }
+.commits .mono { color: var(--ink-2); font-size: 12.5px; }
+.commits span { overflow-wrap: anywhere; min-width: 0; }
+
+.kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; margin: 0; font-size: 13px; }
+.kv dt, .kv dd { padding: 9px 0; margin: 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; min-width: 0; }
+.kv dt:first-of-type, .kv dt:first-of-type + dd { border-top: 0; }
+.kv dt { font-family: var(--font-mono); font-size: 12.5px; }
+.kv dd { text-align: right; display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-2); }
+.kv .from { color: var(--ink-2); }
+.kv .new { font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--ink-2); background: var(--recessed); border-radius: var(--radius-chip); padding: 1px 6px; }
+table.kv { display: table; border-collapse: collapse; }
+table.kv th { text-align: left; font-size: 12px; font-weight: 500; color: var(--ink-2); padding: 8px 10px; border-bottom: 1px solid var(--line); }
+table.kv td { padding: 8px 10px; border-top: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+
+/* The box the approver ticks to say they have read the release's warnings. */
+.ack { display: flex; gap: 10px; align-items: center; min-height: 44px; font-size: 14px; color: var(--ink); padding: 10px 14px; border-radius: var(--radius-lg); background: var(--warn-soft); cursor: pointer; }
+.ack input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
+
+/* The decision column: the kit's side sections. */
+.side-panel { padding: 18px 22px; }
+.sum-sec { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.sum-sec:first-child { padding-top: 0; }
+.sum-sec:last-child { border-bottom: 0; padding-bottom: 0; }
+.sum-sec h2 { font-size: 13px; font-weight: 500; color: var(--ink-2); margin-bottom: 6px; }
+.sum-sec p { font-size: 14px; color: var(--ink); }
+.sum-sec p + p { margin-top: 8px; }
+.sum-line { display: flex; align-items: flex-start; gap: 8px; font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
+.sum-line + .sum-line { margin-top: 6px; }
+.sum-line > .i { margin-top: 3px; vertical-align: 0; color: var(--ink-2); }
+.sum-line > .i.good { color: var(--good); }
+.sum-line > .i.warn { color: var(--warn); }
+/* The root files: never folded, and marked as what the passkey approves to run as root. */
+.diff-panel { border-left: 3px solid var(--warn); }
+.diff-panel > .panel-head { justify-content: flex-start; gap: 8px; flex-wrap: nowrap; align-items: flex-start; }
+.diff-panel > .panel-head > .i { color: var(--warn); flex: none; margin-top: 4px; }
+.diff-panel > .panel-head > h2 { flex: 1; min-width: 0; }
+.diff-panel > .diff, .diff-panel > .panel-body { margin: 6px 22px 18px; }
+/* Text the repo wrote (its notes, its declared lines), quoted on a tint. */
+.quote { background: var(--recessed); border-radius: var(--radius-card); padding: 10px 14px; color: var(--ink-2); }
+.quote > div + div { margin-top: 4px; }
+/* The approval window: how much of it is used. */
+.window-bar { display: block; width: 100%; height: 6px; margin: 8px 0 4px; }
+.window-bar .rest { fill: var(--recessed); }
+.window-bar .used { fill: var(--warn); }
+.window-scale { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; font-family: var(--font-mono); color: var(--ink-2); }
+
+.facts { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+.facts li { display: flex; gap: 8px; align-items: baseline; padding: 10px 0; }
+.facts li + li { border-top: 1px solid var(--line); }
+.facts li:first-child { padding-top: 0; }
+.facts .i { color: var(--good); align-self: center; }
+/* A root step's facts: labels in one column, values that wrap anywhere (long paths). */
+.root-facts li > span:first-child { flex: none; width: 110px; color: var(--ink-2); }
+.root-facts li > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.hash { font: 500 12.5px/1.6 var(--font-mono); color: var(--ink); overflow-wrap: anywhere; }
+.hash .grp { margin-right: .5ch; }
+
+/* The decision's buttons: Approve full width, then the rest. */
+.actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 18px 22px; }
+.actions .row { display: flex; gap: 8px; }
+.actions .row .house-btn { flex: 1; }
+.actions .house-btn-primary { width: 100%; min-height: 48px; white-space: normal; text-align: center; line-height: 1.25; padding: 8px 16px; }
+.actions .house-btn .i { flex: none; }
+.actions .expires { font-size: 13px; color: var(--ink-2); text-align: center; }
+.confirm { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--control-line); border-radius: var(--radius-card); font-size: 14px; }
+.confirm p { color: var(--ink-2); }
+.result { border-radius: var(--radius-card); padding: 10px 12px; font-size: 14px; display: flex; gap: 10px; align-items: flex-start; }
+.result .i { margin-top: 3px; vertical-align: 0; }
+.result.ok { background: var(--good-soft); color: var(--ink); }
+.result.ok .i { color: var(--good); }
+.result.no { background: var(--recessed); }
+.result-body { flex: 1; min-width: 0; }
+.result-body > * { margin: 0; }
+.result-body > * + * { margin-top: 8px; }
+.result-head { font-weight: 600; }
+.touching { display: inline-flex; align-items: center; gap: 10px; }
+
+/* ---------- Forms, logs, locks, passkeys ---------- */
+.log {
+  margin: 0; padding: 14px; border-radius: var(--radius-card); background: var(--recessed);
+  font: 400 12.5px/1.55 var(--font-mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; max-height: 70svh; overflow: auto;
+}
+.panel > .log { margin: 10px 22px 18px; }
+.form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+.form-row input, .lock-form select {
+  min-height: 44px; padding: 0 12px; border: 1px solid var(--control-line); border-radius: var(--radius);
+  background: var(--bg); color: var(--ink); font: inherit; min-width: 0;
+}
+/* 16px or more in fields on a phone: iPhone Safari zooms in on anything smaller when tapped. */
+@media (max-width: 53.75em) {
+  .form-row input, .lock-form select { font-size: max(16px, 1em); }
+  .lock-form .reason { flex-basis: 100%; }
+}
+.lock-form .for { font-size: 13px; font-weight: 500; color: var(--ink-2); align-self: center; }
+.form-row input { flex: 1 1 220px; }
+.form-row.col input { flex: none; }
+.form-label { font-size: 13px; color: var(--ink-2); margin-top: 4px; }
+.lock-form select { padding: 0 10px; }
+/* The project filter at the top of Builds and Deploys. */
+.gs-filter { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 18px; }
+.gs-filter .for { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+.gs-filter select {
+  min-height: 44px; padding: 0 10px; border: 1px solid var(--control-line); border-radius: var(--radius);
+  background: var(--bg); color: var(--ink); font: inherit; min-width: 0; max-width: 100%;
+}
+@media (max-width: 53.75em) { .gs-filter select { font-size: max(16px, 1em); flex: 1 1 auto; } }
+.sign { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
+
+/* ---------- Narrower screens ---------- */
+@media (max-width: 960px) {
+  .two { grid-template-columns: minmax(0, 1fr); }
+  /* Approve: one column; the decision's buttons stay at the foot of the screen. */
+  .ap-grid { display: flex; flex-direction: column; gap: 20px; align-items: stretch; }
+  .ap-main, .ap-side { display: contents; }
+  .ap-grid > *, .ap-main > *, .ap-side > * { min-width: 0; max-width: 100%; }
+  .o1 { order: 1; } .o2 { order: 2; } .o3 { order: 3; } .o4 { order: 4; } .o5 { order: 5; } .o6 { order: 6; } .o7 { order: 7; }
+  .actions {
+    order: 20; position: sticky; bottom: 0; z-index: 5;
+    grid-template-columns: minmax(0, 1fr) auto;
+    margin: 0 -24px; padding: 12px 24px calc(12px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--control-line); border-radius: 0; background: var(--bg);
+  }
+  .actions > noscript, .actions > .expires, .actions > .warn-box { grid-column: 1 / -1; }
+  .actions .row .house-btn { min-height: 48px; }
+  /* Something must be read first (root files, notes, a root script): Approve follows it. */
+  .actions.unpinned { position: static; margin: 0; border: 0; border-radius: var(--radius-lg); background: var(--surface); }
+}
+@media (max-width: 640px) {
+  :root { --fs-h1: 22px; }
+  .house-title { font-size: 22px; }
+  /* An approval page is a task: its own buttons take the foot, and the crumbs lead back. */
+  body:has(.actions) .house-bottom-nav { display: none; }
+  body:has(.actions) .house-page { padding-bottom: 24px; }
+  .actions { margin: 0 -14px; padding: 12px 14px calc(12px + env(safe-area-inset-bottom)); }
+  .actions.unpinned { margin: 0; }
+  /* The overview's Locks line is a fixed line; the More menu has Locks. */
+  section:has(#locks-h) { display: none; }
+  .gs-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  .gs-row > :first-child { grid-column: 1 / -1; }
+  .gs-row .gs-extra { grid-column: 1 / -1; }
+  .gs-row > .what { grid-column: 1; }
+  .gs-cols { grid-template-columns: minmax(0, 1fr); }
+  .rows > li:not(.gs-row) { grid-template-columns: minmax(0, 1fr) auto; }
+  .needs-item .house-actions { width: 100%; justify-content: flex-end; }
+  .panel-head { padding: 16px 16px 6px; }
+  .panel-body { padding: 10px 16px 16px; }
+  .panel > .rows, .panel > .empty-note { padding: 0 16px 8px; }
+  .side-panel, .actions.unpinned { padding: 16px; }
+  .folds > .block { padding: 14px 16px; }
+  details.stmt summary, details.fetch summary { padding-left: 40px; padding-right: 16px; }
+  details.stmt > p, details.stmt > .block { margin: 0 16px 10px; }
+  details.stmt pre { margin: 0 16px 14px; }
+  .diff-panel > .diff, .diff-panel > .panel-body { margin: 6px 16px 16px; }
+  .panel > .log { margin: 10px 16px 16px; }
+  .commits li { grid-template-columns: 62px minmax(0, 1fr); }
+  .house-switcher-menu { width: min(276px, calc(100vw - 24px)); }
+}
+
+/* Windows high-contrast (forced colours): the dots and the current tab carry meaning, so keep them. */
+@media (forced-colors: active) {
+  .house-tl-dot { forced-color-adjust: none; }
+  .house-bnav-btn[aria-current="page"], .house-nav-tab[aria-current="page"] { color: Highlight; }
+  .house-btn[disabled] { color: GrayText; }
+}
+
+/* Utilities in place of inline styles, which the page's CSP (style-src 'self') blocks.
+   !important keeps the priority the inline style had. */
+.abs { position:absolute !important; }
+.b-0 { border:0 !important; }
+.basis-full { flex-basis:100% !important; }
+.break-all { word-break:break-all !important; }
+.c-add { color:var(--good) !important; }
+.c-del { color:var(--bad) !important; }
+.c-ink-2 { color:var(--ink-2) !important; }
+.c-muted { color:var(--ink-2) !important; }
+.col { flex-direction:column !important; }
+.d-block { display:block !important; }
+.fill-disc { fill:var(--accent) !important; }
+.fill-warn { fill:var(--warn) !important; }
+.fs-13 { font-size:13px !important; }
+.fs-14 { font-size:14px !important; }
+.fs-14h { font-size:14.5px !important; }
+.fw-400 { font-weight:400 !important; }
+.icon-14 { width:14px !important; height:14px !important; }
+.m-0 { margin:0 !important; }
+.m-0-0-6 { margin:0 0 6px !important; }
+.m-12-0-4 { margin:12px 0 4px !important; }
+.m-6-0-0 { margin:6px 0 0 !important; }
+.m-6-0-2 { margin:6px 0 2px !important; }
+.m-8-0-0 { margin:8px 0 0 !important; }
+.maxw-420 { max-width:420px !important; }
+.maxw-68ch { max-width:68ch !important; }
+.mb-10 { margin-bottom:10px !important; }
+.mb-12 { margin-bottom:12px !important; }
+.mb-16 { margin-bottom:16px !important; }
+.mb-2 { margin-bottom:2px !important; }
+.mb-20 { margin-bottom:20px !important; }
+.ml-4 { margin-left:4px !important; }
+.mt-10 { margin-top:10px !important; }
+.mt-12 { margin-top:12px !important; }
+.mt-18 { margin-top:18px !important; }
+.mt-6 { margin-top:6px !important; }
+.mt-8 { margin-top:8px !important; }
+.pl-10 { padding-left:10px !important; }
+.stretch { align-items:stretch !important; }
+.w-full { width:100% !important; }
+
+/* Touch screens: the small text links get a 44px tap area. */
+@media (pointer: coarse) {
+  .linkbtn, .house-crumbs a, .panel-head a.aside { min-height: 44px; }
+}
+
+/* Waiting for a machine or your phone to answer: a small bar under the words. Not `.waiting`,
+   which the waiting dots used to use. */
+.is-waiting::after {
+  content: ""; display: block; width: 64px; height: 2px; margin: 8px auto 0; border-radius: 1px;
+  background: var(--accent); opacity: .5;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .is-waiting::after {
+    opacity: 1;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 50% 100% no-repeat var(--line);
+    animation: waiting 1.4s ease-in-out infinite;
+  }
+  @keyframes waiting { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+}
+#registerOut.is-waiting::after { margin-left: 0; }
+/* A build's files: name and size, then the sha256, wrapping anywhere. */
+.files .file-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.files .file-row a { overflow-wrap: anywhere; }
+code.sha { display: block; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; word-break: break-all; margin-top: 2px; }
+.panel-head .aside code.sha { display: inline; }
+
+/* ---------- gshank-server demo: a bar under the top bar on every page ---------- */
+.demo-bar { background: var(--warn-soft); color: var(--ink); border-bottom: 1px solid var(--line); font-size: 13.5px; line-height: 1.4; padding: 8px 20px; text-align: center; }
+.demo-bar strong { color: var(--warn); font-weight: 650; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; margin-right: 8px; }

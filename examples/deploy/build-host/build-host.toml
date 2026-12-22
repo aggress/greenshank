@@ -1,0 +1,24 @@
+# build-host.toml (root 0644): the build host's folders and the only projects it builds. The
+# server sends a project's name, never a repo address.
+artifacts = "/services/greenshank/artifacts"
+caller = "gshank-bh"
+
+[build]
+mirrors = "/services/greenshank/disk/mirrors"
+builds = "/services/greenshank/disk/builds"
+steps = "/services/greenshank/disk/steps"
+cargo_home = "/services/greenshank/disk/cargo"
+toolchain = "/opt/rust/rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin"
+results = "/services/greenshank/results"
+cargo_deny = "/services/greenshank/bin/cargo-deny"
+deny_config = "/services/greenshank/deny.toml"
+# Optional: private repos over ssh (<dir>/<project> keys and <dir>/known_hosts).
+# repo_keys = "/services/greenshank/repo-keys"
+# Optional: aarch64 releases need both, or neither.
+# zigbuild = "/services/greenshank/bin/cargo-zigbuild"
+# zig = "/opt/zig/zig"
+# Optional: the hosts a release may download from, redirects included. Empty means off.
+# fetch_hosts = ["github.com", "release-assets.githubusercontent.com"]
+
+[projects]
+web = "git@github.com:example/web.git"

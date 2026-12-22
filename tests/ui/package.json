@@ -1,0 +1,11 @@
+{
+  "name": "greenshank-ui-tests",
+  "private": true,
+  "description": "Browser tests for Greenshank's approval page. Run tests/ui/run.sh (one engine) or tests/ui/browsers.sh (all three).",
+  "scripts": {
+    "test": "bash run.sh"
+  },
+  "devDependencies": {
+    "playwright-core": "1.63.0"
+  }
+}

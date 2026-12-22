@@ -1,0 +1,15 @@
+# Greenshank's apply unit: runs an accepted deploy's steps on this
+# machine, so it finishes even if the connection to the build host drops. Started only by the root
+# helper's `apply` verb, never at boot. No sandboxing here on purpose: it calls the root
+# helper through sudo, which needs to write app folders with its root powers, and
+# NoNewPrivileges would block sudo itself. Each hook it starts has its own sandbox.
+[Unit]
+Description=Greenshank: apply the accepted deploy to %i
+
+[Service]
+Type=exec
+User=gshank-recv
+Group=gshank-recv
+ExecStart=/services/greenshank-receive/bin/gshank-receive apply-run %i
+Restart=no
+RuntimeMaxSec=3h

@@ -1,0 +1,118 @@
+/* Greenshank's plain look: what the page wears with no theme kit set (server.toml's
+   theme_dir unset). It defines the tokens app.css uses and lays out the page's shell with
+   system fonts. A theme kit replaces this file; it is never loaded beside one. */
+:root {
+  color-scheme: light;
+  --bg: #ffffff; --surface: #f5f6f4; --recessed: #ebede9; --line: #dfe2dd; --control-line: #737970;
+  --ink: #17191a; --ink-2: #555b58; --ghost: #939891; --accent: #1d7347; --focus: #1d7347;
+  --good: #1d7347; --good-soft: #e4f2ea; --warn: #8a5208; --warn-soft: #f7ecd9; --bad: #b2312d; --bad-soft: #f9e7e6;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius: 6px; --radius-lg: 10px; --radius-card: 10px; --radius-chip: 999px; --radius-popover: 10px;
+  --fs-h1: 1.6rem; --control-h: 36px;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111413; --surface: #181c1a; --recessed: #212624; --line: #2b312e; --control-line: #78827c;
+  --ink: #edf1ef; --ink-2: #a0aaa5; --ghost: #6d7772; --accent: #5cc591; --focus: #5cc591;
+  --good: #5cc591; --good-soft: #152a20; --warn: #e9b155; --warn-soft: #2b2113; --bad: #ef7a75; --bad-soft: #2d1818;
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--font-sans); }
+body { margin: 0; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.mono, code { font-family: var(--font-mono); font-size: 0.92em; }
+
+/* The top bar: name, places, who and the theme switch. */
+.house-topbar { position: sticky; top: 0; z-index: 40; background: var(--bg); border-bottom: 1px solid var(--line); }
+.house-topbar-inner { max-width: 1180px; margin: 0 auto; padding: 0 20px; min-height: 56px; display: flex; align-items: center; gap: 14px; }
+.house-brand-wrap { display: flex; align-items: center; flex-shrink: 0; }
+.house-brand-link { display: inline-flex; align-items: center; gap: 10px; min-height: var(--control-h); padding: 4px 8px 4px 4px; border-radius: var(--radius); color: var(--ink); font-weight: 600; text-decoration: none; }
+.house-brand-link:hover { background: var(--surface); }
+.house-brand-icon { width: 24px; height: 24px; display: block; }
+/* No list of apps without a kit, so no switcher. */
+.house-switcher-btn, .house-switcher-menu { display: none; }
+.house-nav-tabs { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.house-nav-tab { min-height: var(--control-h); display: inline-flex; align-items: center; padding: 0 12px; border-bottom: 2px solid transparent; color: var(--ink-2); text-decoration: none; white-space: nowrap; }
+.house-nav-tab:hover { color: var(--ink); }
+.house-nav-tab[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+.house-nav-count { display: inline-flex; align-items: center; justify-content: center; margin-left: 6px; min-width: 20px; height: 20px; padding: 0 6px; border-radius: var(--radius-chip); background: var(--accent); color: var(--bg); font-size: 0.75rem; font-weight: 600; }
+.house-topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.house-user { color: var(--ink-2); }
+.house-theme-btn { min-width: var(--control-h); min-height: var(--control-h); display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: var(--radius); color: var(--ink-2); cursor: pointer; }
+.house-theme-btn:hover { background: var(--surface); color: var(--ink); }
+
+/* The phone's tab bar, shown in place of the top bar's places. */
+.house-bottom-nav { display: none; position: fixed; bottom: 0; left: 0; right: 0; z-index: 38; background: var(--bg); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+.house-bnav-btn { flex: 1 1 0; min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; background: transparent; border: 0; color: var(--ink-2); font: inherit; font-size: 0.75rem; text-decoration: none; cursor: pointer; }
+.house-bnav-btn[aria-current="page"] { color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
+.house-bnav-btn .house-nav-count { margin-left: 4px; height: 16px; min-width: 16px; font-size: 0.65rem; }
+
+/* The page. */
+.house-page { max-width: 1180px; margin: 0 auto; padding: 28px 20px 96px; }
+.house-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.house-title { margin: 0; font-size: var(--fs-h1); font-weight: 600; letter-spacing: -0.01em; }
+.house-sub { margin: 4px 0 0; color: var(--ink-2); }
+.house-eyebrow { font-family: var(--font-mono); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-2); margin: 20px 0 12px; }
+.house-eyebrow-top { margin-top: 0; }
+.house-crumbs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); margin: -6px 0 6px; }
+.house-crumbs a { color: var(--ink-2); display: inline-flex; align-items: center; min-height: var(--control-h); text-decoration: none; }
+.house-crumbs a:hover { color: var(--ink); }
+.house-muted { color: var(--ink-2); }
+.house-link { color: var(--accent); display: inline-flex; align-items: center; min-height: var(--control-h); }
+.house-prose-block { max-width: 66ch; }
+.house-prose-block h2 { margin: 0 0 6px; font-size: 1.1rem; font-weight: 600; }
+.house-prose-block p { margin: 0; color: var(--ink-2); }
+.house-version-foot { margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--ink-2); font-size: 0.85rem; }
+
+/* Controls and labels. */
+.house-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--control-h); padding: 0 14px; border-radius: var(--radius); border: 1px solid var(--control-line); background: var(--bg); color: var(--ink); font: inherit; font-weight: 500; text-decoration: none; cursor: pointer; }
+.house-btn:not(:disabled):hover { background: var(--surface); }
+.house-btn-primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.house-btn-primary:not(:disabled):hover { background: var(--ink); opacity: 0.9; }
+.house-btn:disabled, .house-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.house-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.house-badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: var(--radius-chip); font-family: var(--font-mono); font-size: 0.75rem; white-space: nowrap; }
+.house-good { color: var(--good); background: var(--good-soft); }
+.house-warn { color: var(--warn); background: var(--warn-soft); }
+.house-bad { color: var(--bad); background: var(--bad-soft); }
+.house-neutral { color: var(--ink-2); background: var(--recessed); }
+
+/* Cards and rows. */
+.house-island { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 18px 20px; }
+.house-alert-island { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 18px; --status: var(--bad); }
+.house-gate-island { --status: var(--warn); }
+.house-alert-island.acked, .house-gate-island.done { --status: var(--good); }
+.house-alert-island h2::before, .house-gate-island > :first-child h3::before { content: ""; display: inline-block; width: 10px; aspect-ratio: 1; border-radius: 50%; background: var(--status); margin-right: 8px; }
+.house-feed-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.house-machine-row { display: grid; grid-template-columns: 200px 110px minmax(220px, 1fr) 150px; gap: 16px; align-items: center; padding: 15px 0; border-bottom: 1px solid var(--line); }
+.house-machine-status { text-align: right; }
+
+/* A release's path through its machines. */
+.house-tl { display: flex; align-items: center; font-family: var(--font-mono); font-size: 0.75rem; }
+.house-tl-node { display: flex; flex: 0 1 auto; flex-direction: column; align-items: center; gap: 4px; min-width: 72px; text-align: center; }
+.house-tl-node b, .house-tl-node span { overflow-wrap: anywhere; }
+.house-tl-node small { font-size: 0.7rem; color: var(--ink-2); font-family: var(--font-sans); }
+.house-tl-node small.warn { color: var(--warn); font-weight: 500; }
+.house-tl-node small.bad { color: var(--bad); font-weight: 500; }
+.house-tl-dot { width: 10px; aspect-ratio: 1; border-radius: 50%; border: 2px solid var(--control-line); background: var(--bg); }
+.house-tl-dot.live { background: var(--good); border-color: var(--good); }
+.house-tl-dot.wait { background: var(--warn); border-color: var(--warn); }
+.house-tl-dot.bad { background: var(--bad); border-color: var(--bad); }
+.house-tl-conn { flex: 1; height: 1px; background: var(--line); margin-bottom: 18px; }
+.house-legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 12px; font-size: 0.85rem; color: var(--ink-2); }
+.house-legend span { display: inline-flex; align-items: center; gap: 8px; }
+
+@media (max-width: 960px) {
+  .house-machine-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .house-machine-status { text-align: left; }
+}
+@media (max-width: 640px) {
+  .house-topbar-inner { padding: 0 12px; gap: 8px; }
+  .house-nav-tabs, .house-user { display: none; }
+  .house-bottom-nav { display: flex; }
+  .house-tl-node.house-tl-older, .house-tl-conn.house-tl-older { display: none; }
+  .house-page { padding: 18px 14px calc(80px + env(safe-area-inset-bottom)); }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.001ms !important; animation-duration: 0.001ms !important; } }

@@ -1,0 +1,3 @@
+    Updating crates.io index
+error: cannot update the lock file /tmp/claude-1000/-home-alice-greenshank/71035065-5d9d-4b51-86a3-2dc363302317/scratchpad/nx/stale/Cargo.lock because --locked was passed to prevent this
+help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.

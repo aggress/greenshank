@@ -1,0 +1,41 @@
+error[banned]: crate 'anyhow = 1.0.104' is explicitly banned
+  ┌─ /repo/deny.toml:5:19
+  │
+5 │ deny = [{ name = "anyhow" }]
+  │                   ━━━━━━ banned here
+  │
+  ├ anyhow v1.0.104
+    └── denysample v0.1.0
+
+warning[parse-error]: error parsing SPDX license expression
+  ┌─ /repo/Cargo.toml:5:12
+  │
+5 │ license = "GPL-3.0"
+  │            ─────── a deprecated license identifier was used
+  │
+  ├ denysample v0.1.0
+
+error[rejected]: failed to satisfy license requirements
+  ┌─ /repo/Cargo.toml:5:12
+  │
+5 │ license = "GPL-3.0"
+  │            ━━━━━━━
+  │            │
+  │            rejected: license is not explicitly allowed
+  │
+  ├ GPL-3.0 - GNU General Public License v3.0 only:
+  ├   - **DEPRECATED**
+  ├   - OSI approved
+  ├   - FSF Free/Libre
+  ├   - Copyleft
+  ├ denysample v0.1.0 (*)
+
+error[wildcard]: found 1 wildcard dependency for crate 'denysample'
+  ┌─ /repo/Cargo.toml:7:11
+  │
+7 │ anyhow = "*"
+  │           ━ wildcard dependency
+  │
+  ├ denysample v0.1.0
+
+bans FAILED, licenses FAILED, sources ok

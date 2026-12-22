@@ -1,0 +1,42 @@
+[package]
+name = "gshank-server"
+description = "Greenshank's server on Build1: SQLite state, the local CLI socket (callers identified by Linux, no tokens), and an append-only audit log."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gshank-core.workspace = true
+gshank-statement.workspace = true
+gshank-receive = { path = "../gshank-receive" }
+gshank-passkey.workspace = true
+gshank-table.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+sha2 = { version = "0.11", default-features = false }
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+http-body = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "fs", "time"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+blake3 = { version = "1", default-features = false, features = ["std"] }
+gshank-parse.workspace = true
+tar = "0.4"
+zstd = { version = "0.14", default-features = false }
+libc = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# gshank-server demo: its store lives in a temp folder, removed on exit.
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
+gshank-passkey = { workspace = true, features = ["testkit"] }
+gshank-table = { workspace = true, features = ["testkit"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+libc = "0.2"
+
+tempfile.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "gshank-passkey"
+description = "Greenshank's passkey check: a WebAuthn ES256 assertion over the SHA-256 of a statement, checked against pinned keys and an origin. Shared by gshank-receive and other projects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Kept to these on purpose: the approver reviews what runs as root.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+sha2 = { version = "0.11", default-features = false }
+base64 = "0.23"
+
+[features]
+# Test keys and assertions, for other crates' tests. Never enable it outside
+# [dev-dependencies]: it exposes fixed-seed signing keys.
+testkit = []

@@ -1,0 +1,18 @@
+# The build host's socket. The server's build
+# key logs in as gshank-bh, forced to `gshank build-bridge`, which connects here. Only gshank-bh
+# is in its group, so agents and the build jobs can't connect; the build host also checks the
+# caller's uid. systemd's default mode would be 0666.
+[Unit]
+Description=Greenshank build host socket
+
+[Socket]
+ListenStream=/run/gshank-buildhost/host.sock
+SocketUser=root
+SocketGroup=gshank-bh
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

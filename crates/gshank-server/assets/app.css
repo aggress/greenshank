@@ -29,6 +29,8 @@ html { -webkit-text-size-adjust: 100%; }
 body { overflow-x: hidden; caret-color: var(--accent); }
 ::selection { background: var(--good-soft); color: var(--ink); }
 h1, h2, h3, p { margin: 0; }
+/* Headings in the look's display face: Ledger's mono, Paper's sans. */
+h1, .panel-head h2 { font-family: var(--font-display, var(--font-sans)); }
 h1 { font-size: var(--fs-h1); line-height: 1.25; font-weight: 500; letter-spacing: -0.02em; text-wrap: balance; }
 a { color: var(--ink); text-underline-offset: 2px; }
 .mono { font-size: 0.93em; }
@@ -341,7 +343,7 @@ table.kv td { padding: 8px 10px; border-top: 1px solid var(--line); vertical-ali
 .gs-filter { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 18px; }
 .gs-filter .for { font-size: 13px; font-weight: 500; color: var(--ink-2); }
 .gs-filter select {
-  min-height: 44px; padding: 0 10px; border: 1px solid var(--control-line); border-radius: var(--radius);
+  min-height: var(--control-h); padding: 0 10px; border: 1px solid var(--control-line); border-radius: var(--radius);
   background: var(--bg); color: var(--ink); font: inherit; min-width: 0; max-width: 100%;
 }
 @media (max-width: 53.75em) { .gs-filter select { font-size: max(16px, 1em); flex: 1 1 auto; } }

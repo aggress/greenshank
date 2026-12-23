@@ -4120,7 +4120,7 @@ mod tests {
             assert!(light.contains(&format!("--{t}:")), "plain.css doesn't define --{t}");
         }
         // The colours change with the theme; sizes and fonts don't need to.
-        for t in used.iter().filter(|t| !t.starts_with("radius") && !t.starts_with("font") && !t.starts_with("fs-")) {
+        for t in used.iter().filter(|t| !t.starts_with("radius") && !t.starts_with("font") && !t.starts_with("fs-") && !t.starts_with("control-h")) {
             assert!(dark.split('}').next().unwrap().contains(&format!("--{t}:")), "plain.css's dark theme doesn't set --{t}");
         }
         assert!(PLAIN_JS.contains("'greenshank-theme'") && PLAIN_JS.contains("data-house-theme-toggle"));

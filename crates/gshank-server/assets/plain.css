@@ -1,24 +1,33 @@
-/* Greenshank's plain look: what the page wears with no theme kit set (server.toml's
-   theme_dir unset). It defines the tokens app.css uses and lays out the page's shell with
-   system fonts. A theme kit replaces this file; it is never loaded beside one. */
+/* Greenshank's built-in look, Ledger: what the page wears with no theme kit set (server.toml's
+   theme_dir unset). Dense, square and data-first: compact spacing, square corners, flat cards,
+   underline tabs, small type with headings in the mono face, ledger-green ink. It defines the
+   tokens app.css uses and lays out the page's shell with system fonts. A theme kit replaces
+   this file; it is never loaded beside one. */
 :root {
   color-scheme: light;
-  --bg: #ffffff; --surface: #f5f6f4; --recessed: #ebede9; --line: #dfe2dd; --control-line: #737970;
-  --ink: #17191a; --ink-2: #555b58; --ghost: #939891; --accent: #1d7347; --focus: #1d7347;
-  --good: #1d7347; --good-soft: #e4f2ea; --warn: #8a5208; --warn-soft: #f7ecd9; --bad: #b2312d; --bad-soft: #f9e7e6;
+  --bg: #FBFBF8; --surface: #F3F4EF; --recessed: #E7E9E2; --line: #D7DBD1; --control-line: #6B7268;
+  --ink: #101311; --ink-2: #4A514C; --ghost: #959A92; --accent: #0F6B4F; --focus: #1B52B0;
+  --good: #166A44; --good-soft: #E1F1E8; --warn: #8A4F06; --warn-soft: #F7EBD6; --bad: #AE2B27; --bad-soft: #F9E5E4;
+  --primary-bg: #0F5C43; --primary-ink: #FFFFFF;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --radius: 6px; --radius-lg: 10px; --radius-card: 10px; --radius-chip: 999px; --radius-popover: 10px;
-  --fs-h1: 1.6rem; --control-h: 36px;
+  --font-display: var(--font-mono);
+  --radius: 2px; --radius-lg: 2px; --radius-card: 0px; --radius-chip: 2px; --radius-popover: 2px;
+  --fs-h1: 20px; --control-h: 36px;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111413; --surface: #181c1a; --recessed: #212624; --line: #2b312e; --control-line: #78827c;
-  --ink: #edf1ef; --ink-2: #a0aaa5; --ghost: #6d7772; --accent: #5cc591; --focus: #5cc591;
-  --good: #5cc591; --good-soft: #152a20; --warn: #e9b155; --warn-soft: #2b2113; --bad: #ef7a75; --bad-soft: #2d1818;
+  --bg: #0C0E0D; --surface: #131614; --recessed: #1B1F1C; --line: #262B27; --control-line: #6C766F;
+  --ink: #E4E9E5; --ink-2: #99A29C; --ghost: #6A746D; --accent: #4FC59A; --focus: #89B3FF;
+  --good: #5BC791; --good-soft: #14291E; --warn: #E8B04F; --warn-soft: #2A2011; --bad: #F07A74; --bad-soft: #2D1717;
+  --primary-bg: #4FC59A; --primary-ink: #07130E;
 }
 * { box-sizing: border-box; }
-html { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--font-sans); }
+/* `hidden` wins over a component's display (the filter's Show button, hidden by script). */
+[hidden] { display: none !important; }
+html { background: var(--bg); color: var(--ink); font: 13px/1.45 var(--font-sans); }
+/* Touch keeps 44px targets. */
+@media (max-width: 640px), (pointer: coarse) { :root { --control-h: 44px; } }
 body { margin: 0; }
 a { color: var(--accent); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -52,7 +61,7 @@ a { color: var(--accent); }
 /* The page. */
 .house-page { max-width: 1180px; margin: 0 auto; padding: 28px 20px 96px; }
 .house-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
-.house-title { margin: 0; font-size: var(--fs-h1); font-weight: 600; letter-spacing: -0.01em; }
+.house-title { margin: 0; font-family: var(--font-display); font-size: var(--fs-h1); font-weight: 600; letter-spacing: -0.01em; }
 .house-sub { margin: 4px 0 0; color: var(--ink-2); }
 .house-eyebrow { font-family: var(--font-mono); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-2); margin: 20px 0 12px; }
 .house-eyebrow-top { margin-top: 0; }
@@ -62,15 +71,15 @@ a { color: var(--accent); }
 .house-muted { color: var(--ink-2); }
 .house-link { color: var(--accent); display: inline-flex; align-items: center; min-height: var(--control-h); }
 .house-prose-block { max-width: 66ch; }
-.house-prose-block h2 { margin: 0 0 6px; font-size: 1.1rem; font-weight: 600; }
+.house-prose-block h2 { margin: 0 0 6px; font-family: var(--font-display); font-size: 1.1rem; font-weight: 600; }
 .house-prose-block p { margin: 0; color: var(--ink-2); }
 .house-version-foot { margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--ink-2); font-size: 0.85rem; }
 
 /* Controls and labels. */
 .house-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--control-h); padding: 0 14px; border-radius: var(--radius); border: 1px solid var(--control-line); background: var(--bg); color: var(--ink); font: inherit; font-weight: 500; text-decoration: none; cursor: pointer; }
 .house-btn:not(:disabled):hover { background: var(--surface); }
-.house-btn-primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-.house-btn-primary:not(:disabled):hover { background: var(--ink); opacity: 0.9; }
+.house-btn-primary { background: var(--primary-bg); color: var(--primary-ink); border-color: var(--primary-bg); }
+.house-btn-primary:not(:disabled):hover { background: var(--primary-bg); opacity: 0.9; }
 .house-btn:disabled, .house-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .house-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .house-badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: var(--radius-chip); font-family: var(--font-mono); font-size: 0.75rem; white-space: nowrap; }

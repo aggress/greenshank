@@ -16,6 +16,9 @@ things; see Status in the README).
 
 ### Changed
 
+- The web UI's built-in look (no theme kit set) is now Ledger: dense, square and data-first,
+  with headings in a monospace face. Headings follow a theme kit's display face too. The
+  README's GIFs and screenshots are remade in it.
 - A check's sandbox uses the account's own home as its empty `$HOME`, not a fixed one.
 - `gshank deploy-events` sends each message by running `$GSHANK_NOTIFY <project> <line>`, with
   no default program, and stops before sending when it isn't set, so no event is lost.
@@ -24,6 +27,11 @@ things; see Status in the README).
 
 - The old spelling of `lock = "lease"` and `[lease]` in `~/.config/gshank/config.toml`, read
   with a warning since 0.3.32.
+
+### Fixed
+
+- Without a theme kit, the Builds and Deploys project filter showed its Show button even with
+  script on; `hidden` now wins over a button's display.
 
 ## [0.3.33] - 2026-12-22
 

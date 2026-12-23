@@ -1658,3 +1658,22 @@ fn the_tag_poll_refuses_a_pattern_git_would_not_take() {
     assert!(list_tags(&spy, &d, "hello", "x", "v*").is_ok());
     assert!(list_tags(&spy, &d, "hello", "x", "release-*-final").is_ok());
 }
+
+/// The download client's TLS needs its provider named: without one, ureq 3.6 panics at the
+/// first HTTPS request. The provider is looked up before the handshake, so junk from a local
+/// listener is enough: a healthy client returns an error, a lost provider panics.
+#[test]
+fn the_download_client_has_its_tls_provider() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || {
+        if let Ok((mut c, _)) = l.accept() {
+            use std::io::Write;
+            let _ = c.write_all(b"not tls");
+        }
+    });
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().max_redirects(0).proxy(None).timeout_global(Some(std::time::Duration::from_secs(5))).tls_config(super::tls_ring()).build().into();
+    assert!(agent.get(&format!("https://localhost:{port}/")).call().is_err());
+    t.join().unwrap();
+}

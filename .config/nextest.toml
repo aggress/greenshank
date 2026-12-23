@@ -1,0 +1,4 @@
+# A hand run of `cargo nextest run` stops a test that hangs: it is marked slow each minute and
+# ended after five (the whole suite takes about a minute). `gshank check` also caps each step.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }

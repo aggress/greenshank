@@ -14,7 +14,7 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
 fn ts(y: i16, mo: i8, d: i8, h: i8, mi: i8, tz: &str) -> i64 {
-    DateTime::new(y, mo, d, h, mi, 0, 0).unwrap().to_zoned(TimeZone::get(tz).unwrap()).unwrap().timestamp().as_second()
+    DateTime::new(y, mo, d, h, mi, 0, 0).unwrap().to_zoned_datetime(TimeZone::get(tz).unwrap()).unwrap().timestamp().as_second()
 }
 
 const UTC: &str = "UTC";

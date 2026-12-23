@@ -16,6 +16,7 @@ things; see Status in the README).
 
 ### Changed
 
+- Dependencies: jiff 1.1, ureq 3.6 (TLS stays on ring), object 0.41, zstd 0.14.5, clap 4.6.10.
 - The web UI's built-in look (no theme kit set) is now Ledger: dense, square and data-first,
   with headings in a monospace face. Headings follow a theme kit's display face too. The
   README's GIFs and screenshots are remade in it.

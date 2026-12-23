@@ -28,7 +28,10 @@ gshank-parse.workspace = true
 tar = "0.4"
 zstd = { version = "0.14", default-features = false }
 libc = "0.2"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# TLS through ring: ureq 3.6's "rustls" feature would bring aws-lc-rs (a C library built with
+# cmake). build.rs hands ureq ring's provider.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 # gshank-server demo: its store lives in a temp folder, removed on exit.
 tempfile.workspace = true
 

@@ -13,7 +13,7 @@
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 use crate::{Refused, refuse};
 
@@ -128,12 +128,12 @@ fn covers_whole_day(windows: &[QuietWindow]) -> bool {
 
 /// The first occurrence of `HH:MM` on `date` in `tz`.
 ///
-/// jiff's `to_zoned` resolves an ambiguous fall-back time with the **earlier** offset, so
+/// jiff's `to_zoned_datetime` resolves an ambiguous fall-back time with the **earlier** offset, so
 /// this is the first occurrence. A time the clocks skip (spring-forward) is mapped to the
 /// next real time.
 fn zoned_on(date: Date, hour: i8, min: i8, tz: &TimeZone) -> Option<Timestamp> {
     let dt = DateTime::new(date.year(), date.month(), date.day(), hour, min, 0, 0).ok()?;
-    Some(dt.to_zoned(tz.clone()).ok()?.timestamp())
+    Some(dt.to_zoned_datetime(tz.clone()).ok()?.timestamp())
 }
 
 fn parse_part(part: &str, full: &str) -> Result<(i8, i8, TimeZone), Refused> {
@@ -170,7 +170,7 @@ pub fn quiet_until(windows: &[QuietWindow], now_unix: i64) -> Result<Option<i64>
     loop {
         let mut next: Option<Timestamp> = None;
         for w in windows {
-            let today = Zoned::new(end, w.start_tz.clone()).date();
+            let today = ZonedDateTime::new(end, w.start_tz.clone()).date();
             let yesterday = today.yesterday().map_err(|_| Refused("quiet hours: the date cannot move backwards (internal error)".into()))?;
             for date in [today, yesterday] {
                 if let Some((start, e)) = w.instance(date)
@@ -199,7 +199,7 @@ pub fn next_quiet_start(windows: &[QuietWindow], now_unix: i64) -> Option<i64> {
     let now = Timestamp::new(now_unix, 0).ok()?;
     let mut earliest: Option<Timestamp> = None;
     for w in windows {
-        let today = Zoned::new(now, w.start_tz.clone()).date();
+        let today = ZonedDateTime::new(now, w.start_tz.clone()).date();
         for date in [today, today.tomorrow().ok()?] {
             if let Some((start, _)) = w.instance(date)
                 && start > now
@@ -216,7 +216,7 @@ mod tests {
     use super::*;
 
     fn ts(y: i16, mo: i8, d: i8, h: i8, mi: i8, tz: TimeZone) -> i64 {
-        DateTime::new(y, mo, d, h, mi, 0, 0).unwrap().to_zoned(tz).unwrap().timestamp().as_second()
+        DateTime::new(y, mo, d, h, mi, 0, 0).unwrap().to_zoned_datetime(tz).unwrap().timestamp().as_second()
     }
 
     /// A plain window: 01:30 UTC to 07:30 UTC.
@@ -292,7 +292,7 @@ mod tests {
         // 07:30 BST on 24 Oct = 06:30 UTC
         assert_eq!(end, ts(2026, 10, 24, 6, 30, TimeZone::UTC));
         // Sanity: the end in UTC is 06:30
-        let end_dt = Zoned::new(Timestamp::new(end, 0).unwrap(), TimeZone::UTC).datetime();
+        let end_dt = ZonedDateTime::new(Timestamp::new(end, 0).unwrap(), TimeZone::UTC).datetime();
         assert_eq!(end_dt.hour(), 6);
         assert_eq!(end_dt.minute(), 30);
         let _ = london;
@@ -307,7 +307,7 @@ mod tests {
         let end = quiet_until(&[w], now).unwrap().unwrap();
         // 07:30 GMT on 26 Oct = 07:30 UTC
         assert_eq!(end, ts(2026, 10, 26, 7, 30, TimeZone::UTC));
-        let end_dt = Zoned::new(Timestamp::new(end, 0).unwrap(), TimeZone::UTC).datetime();
+        let end_dt = ZonedDateTime::new(Timestamp::new(end, 0).unwrap(), TimeZone::UTC).datetime();
         assert_eq!(end_dt.hour(), 7);
         assert_eq!(end_dt.minute(), 30);
     }
@@ -328,7 +328,7 @@ mod tests {
     }
 
     /// The UK falls back on 25 October: 01:30 London happens twice that day.
-    /// jiff's `to_zoned` picks the earlier offset, so the first occurrence is 01:30 BST.
+    /// jiff's `to_zoned_datetime` picks the earlier offset, so the first occurrence is 01:30 BST.
     #[test]
     fn ambiguous_times_use_the_earlier_offset() {
         let london = TimeZone::get("Europe/London").unwrap();

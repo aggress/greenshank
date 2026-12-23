@@ -43,6 +43,8 @@ fn my_uid() -> u32 {
 
 fn call(sock: &Path, method: &str, path: &str, body: Option<&str>) -> (u16, serde_json::Value) {
     let mut s = UnixStream::connect(sock).unwrap();
+    // A server that stops answering fails the test, not hangs it (one hung for 8 days, 15 Dec).
+    s.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
     let body = body.unwrap_or("");
     write!(s, "{method} {path} HTTP/1.1\r\nHost: g\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     let out = answer::answer(&mut s);

@@ -871,7 +871,8 @@ fn fetch_download(url: &str, hosts: &[String], sha: Option<&str>, dest: &Path, m
         }
         // No redirects of our own: we follow at most five, each through the policy.
         // `.proxy(None)`: the download client never honours proxy settings.
-        let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).max_redirects_will_error(false).timeout_global(Some(remaining)).proxy(None).build().into();
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder().max_redirects(0).max_redirects_will_error(false).timeout_global(Some(remaining)).proxy(None).tls_config(tls_ring()).build().into();
         match agent.get(&current).call() {
             // A 3xx comes back as Ok here (redirects are off); the policy decides about
             // the next hop. Anything else in Err is a failure: no connection, a timeout,
@@ -3408,6 +3409,17 @@ pub fn ls_remote_main(r: &dyn Runner, d: &Dirs, project: &str, repo: &str) -> Re
         return Ok(Some(sha.to_string()));
     }
     Ok(None)
+}
+
+/// TLS for the download client: rustls with ring's crypto, named here so ureq never falls
+/// back to a process-wide default or another library (deny.toml bans aws-lc).
+// rustls marks ring's provider deprecated (no post-quantum key exchange); kept on purpose.
+#[allow(deprecated)]
+pub(crate) fn tls_ring() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .build()
 }
 
 #[cfg(test)]

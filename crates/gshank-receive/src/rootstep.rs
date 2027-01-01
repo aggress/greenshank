@@ -67,6 +67,48 @@ pub fn code_matches(typed: &str, statement: &str) -> bool {
     t.len() == 16 && t == short_code(statement).replace('-', "")
 }
 
+/// How many answers a shown step takes before its approval ends unused (an
+/// Enter pressed before the paste shouldn't end it). Within one run only: the approval was
+/// used up before the screen was shown, so running the line again finds nothing to run.
+pub const TRIES: u32 = 3;
+
+/// The terminal the question is asked on: `ask` gives `None` at end of input.
+pub trait Asker {
+    fn ask(&mut self, q: &str) -> Result<Option<String>, Refused>;
+    fn say(&mut self, s: &str) -> Result<(), Refused>;
+}
+
+/// Asks `first`, then up to [`TRIES`] answers in all; `Ok(true)` once `right` takes one. An empty
+/// or wrong answer says which it was and how many tries are left, then asks `again`; `wrong` names
+/// what a wrong answer isn't ("the code"). End of input stops at once, using no more tries; so
+/// does an approval whose window has closed (`fresh`, checked before each new try), as an `Err`.
+pub fn ask_tries(t: &mut impl Asker, first: &str, again: &str, wrong: &str, fresh: impl Fn() -> Result<(), Refused>, right: impl Fn(&str) -> bool) -> Result<bool, Refused> {
+    let mut q = first;
+    for used in 1..=TRIES {
+        if used > 1 {
+            fresh()?;
+        }
+        let Some(answer) = t.ask(q)? else {
+            // A closed terminal reads as end of input but can't be written to: the step still
+            // ends declined.
+            let _ = t.say("\n(end of input)\n");
+            return Ok(false);
+        };
+        if right(&answer) {
+            return Ok(true);
+        }
+        let left = TRIES - used;
+        let what = if answer.is_empty() { "Nothing was typed".to_string() } else { format!("That isn't {wrong}") };
+        match left {
+            0 => t.say(&format!("{what}.\n"))?,
+            1 => t.say(&format!("{what}. 1 try left.\n"))?,
+            n => t.say(&format!("{what}. {n} tries left.\n"))?,
+        }
+        q = again;
+    }
+    Ok(false)
+}
+
 /// The checker's own mark: the highest step number it has shown (run or declined), in
 /// `<base>/highest` (base: `/var/lib/gshank-apply-root/.root-steps`). Its own file, not
 /// record.json, which older checkers would refuse. Missing: 0.
@@ -299,8 +341,7 @@ impl Repo {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| io("git archive", e))?;
-        let out = child.stdout.take().expect("piped");
-        let unpacked = unpack_tree(out, dest);
+        let unpacked = unpack_all(child.stdout.take().expect("piped"), dest);
         let status = child.wait().map_err(|e| io("git archive", e))?;
         unpacked?;
         if !status.success() {
@@ -436,16 +477,50 @@ fn git_command() -> Command {
     c
 }
 
+/// git's output, read as bytes up to `MAX_GIT_OUT`: past that git is killed and the step
+/// refused, so a tree that names one subtree many times can't fill root's memory.
 fn run_git(cmd: &mut Command, what: &str) -> Result<Vec<u8>, Refused> {
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| io(what, e))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(Refused(format!("{what} failed: {}", escape_line(err.lines().last().unwrap_or("").as_bytes()))));
-    }
-    if out.stdout.len() as u64 > MAX_GIT_OUT {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| io(what, e))?;
+    let err = child.stderr.take().expect("piped");
+    // Only the last line is shown: 64 KiB of it is kept, the rest read and dropped while git runs.
+    let errs = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut r = err;
+        let _ = (&mut r).take(64 << 10).read_to_end(&mut kept);
+        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        kept
+    });
+    let mut out = Vec::new();
+    let read = child.stdout.take().expect("piped").take(MAX_GIT_OUT + 1).read_to_end(&mut out);
+    if read.is_ok() && out.len() as u64 > MAX_GIT_OUT {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(Refused(format!("{what} said too much")));
     }
-    Ok(out.stdout)
+    let status = child.wait().map_err(|e| io(what, e))?;
+    let err = errs.join().unwrap_or_default();
+    read.map_err(|e| io(what, e))?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err);
+        return Err(Refused(format!("{what} failed: {}", escape_line(err.lines().last().unwrap_or("").as_bytes()))));
+    }
+    Ok(out)
+}
+
+/// git pads its last 10 KiB record after the tar's end marker; more than this isn't padding.
+const MAX_PAD: u64 = 1 << 20;
+
+/// The tree from a pipe, then git's padding after the end marker read too (tar stops at the
+/// marker, and git still writing would die of SIGPIPE and fail the step). A refusal reads no
+/// further: the pipe closes, git dies, and the refusal stands.
+fn unpack_all(mut r: impl Read, dest: &Path) -> Result<(), Refused> {
+    unpack_tree(&mut r, dest)?;
+    let pad = (&mut r).take(MAX_PAD + 1);
+    let n = std::io::copy(&mut { pad }, &mut std::io::sink()).map_err(|e| io("the exported tree", e))?;
+    if n > MAX_PAD {
+        return Err(Refused("the exported tree goes on past its end".into()));
+    }
+    Ok(())
 }
 
 /// Unpack `git archive`'s tar into `dest`: plain relative paths, folders and plain files only
@@ -783,24 +858,836 @@ pub fn user_ok(u: &str) -> bool {
 /// Run the step: `bash <tree>/<script> <args>` as an argv list, the environment cleared and
 /// set here (`PATH`, `STAGE`, `SUDO_USER`), in `/`, with umask 022. Its output goes to the
 /// terminal.
-pub fn execute(p: &Prepared, sudo_user: &str) -> Result<std::process::ExitStatus, Refused> {
+/// Runs the step; with a log, also says whether its output went there (`false`: no pipe could be made).
+/// The third value is the script's last `SUMMARY` line, cleaned and bounded ([`SummaryScan`]), when
+/// its output was copied.
+pub fn execute(p: &Prepared, sudo_user: &str, log: Option<std::fs::File>) -> Result<(std::process::ExitStatus, bool, Option<String>), Refused> {
     if !user_ok(sudo_user) {
         return Err(Refused("SUDO_USER isn't a plain user name".into()));
     }
     let mut cmd = Command::new(BASH);
     cmd.arg(p.tree.join(&p.step.script)).args(&p.step.args).env_clear().env("PATH", STEP_PATH).env("STAGE", &p.tree).env("SUDO_USER", sudo_user).current_dir("/");
+    // With a log, stdout and stderr share one pipe, in the order the script wrote them, and
+    // a thread copies it to this terminal and the log; stdin stays the terminal. A pipe that can't
+    // be made: the script runs as before, without the copy.
+    let piped = log.and_then(|log| std::io::pipe().ok().and_then(|(r, w)| w.try_clone().ok().map(|w2| (r, w, w2, log))));
+    let copier = piped.map(|(r, w, w2, log)| {
+        cmd.stdout(w).stderr(w2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen = slot.clone();
+        std::thread::spawn(move || {
+            let last = copy_out(r, std::io::stdout(), log, slot);
+            let _ = tx.send(last);
+        });
+        (rx, seen)
+    });
     // SAFETY: umask has no preconditions; set for the child and put back after.
     let old = unsafe { libc::umask(0o022) };
-    let r = cmd.status();
+    let r = cmd.spawn().and_then(|mut child| {
+        crate::helper::forward_to(child.id());
+        let r = child.wait();
+        crate::helper::forward_to(0);
+        r
+    });
     // SAFETY: as above.
     unsafe { libc::umask(old) };
-    let _ = std::io::stdout().flush();
-    r.map_err(|e| io("bash", e))
+    // Our copies of the pipe's write end go with the command, so the copy ends when the script
+    // and anything it left holding the pipe are done; something it left running gets 5 s.
+    drop(cmd);
+    let copied = copier.is_some();
+    // The flush only once the copy has ended: a copier stuck on a stalled terminal holds stdout's
+    // lock, and the ending must still be recorded.
+    let mut last = None;
+    if let Some((rx, seen)) = copier {
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(l) => {
+                last = l;
+                let _ = std::io::stdout().flush();
+            }
+            // Something it left still holds the pipe: the last SUMMARY line seen so far stands.
+            Err(_) => last = seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+    r.map(|s| (s, copied, last)).map_err(|e| io("bash", e))
+}
+
+/// The most a step's log keeps; past it, the terminal still gets everything.
+pub const LOG_MAX: u64 = 64 << 20;
+
+/// Copy the script's output to the terminal and the log, as it comes. A terminal that has gone
+/// (a dropped session) stops only the terminal's copy; the log keeps going, up to [`LOG_MAX`].
+/// Returns the last `SUMMARY` line of the whole output.
+fn copy_out(mut from: impl Read, mut term: impl Write, mut log: impl Write, slot: std::sync::Arc<std::sync::Mutex<Option<String>>>) -> Option<String> {
+    let (mut buf, mut logged, mut term_ok, mut log_ok) = ([0u8; 8192], 0u64, true, true);
+    let mut scan = SummaryScan::sharing(slot);
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        scan.feed(&buf[..n]);
+        if term_ok {
+            term_ok = term.write_all(&buf[..n]).and_then(|()| term.flush()).is_ok();
+        }
+        if log_ok {
+            let take = (n as u64).min(LOG_MAX - logged) as usize;
+            log_ok = log.write_all(&buf[..take]).is_ok();
+            logged += take as u64;
+            if logged == LOG_MAX && log_ok {
+                let _ = log.write_all(b"\n(gshank-apply-root: the log stops here, at 64 MiB; the terminal had the rest)\n");
+                log_ok = false;
+            }
+        }
+    }
+    let _ = log.flush();
+    scan.finish()
+}
+
+/// The most bytes of a `SUMMARY` line passed back to the server: the rest of the line goes.
+pub const SUMMARY_MAX: usize = 300;
+/// A line longer than this is read no further: only its start can be a `SUMMARY` line's.
+const LINE_HOLD: usize = 4096;
+
+/// Finds the last line of a step's output that starts with `SUMMARY`, as a terminal shows it:
+/// escape sequences (7-bit and 8-bit C1 forms) are followed byte by byte across reads, so their
+/// payload never counts, and a `\r` keeps only what follows it. Control characters are then taken
+/// out. Nothing else from the output is kept: a script's SUMMARY line must hold no secret
+/// (docs/runbook.md).
+#[derive(Default)]
+pub struct SummaryScan {
+    /// The line's visible bytes so far (at most [`LINE_HOLD`]).
+    line: Vec<u8>,
+    /// Where the scan is in an escape sequence; driven by every byte, held or not (a
+    /// `\r` inside an OSC past the held length is payload, not a new line).
+    esc: EscState,
+    /// A `\r` came in plain text: the next visible byte starts the line afresh (a `\n` ends it).
+    cr: bool,
+    /// The last byte was 0xC2: the next may make an 8-bit C1 control (N3).
+    c2: bool,
+    last: Option<String>,
+    /// Where the last line found is also kept, so a caller that stops waiting for the scan still
+    /// has it.
+    shared: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+}
+
+/// The escape state of [`SummaryScan`], as a terminal keeps it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum EscState {
+    #[default]
+    Ground,
+    /// After ESC: intermediate bytes (0x20–0x2F), then one final byte (N2).
+    Esc,
+    /// A control sequence, through its final byte (0x40–0x7E).
+    Csi,
+    /// An OSC, DCS, SOS, PM or APC string, through BEL or ST.
+    Str,
+    /// ESC inside a string: `\` ends it.
+    StrEsc,
+}
+
+impl SummaryScan {
+    /// A scan that also keeps each line it finds in `slot`.
+    pub fn sharing(slot: std::sync::Arc<std::sync::Mutex<Option<String>>>) -> Self {
+        SummaryScan { shared: Some(slot), ..Default::default() }
+    }
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if std::mem::take(&mut self.c2) {
+                match (self.esc, b) {
+                    (EscState::Ground | EscState::Esc, 0x9b) => {
+                        self.esc = EscState::Csi;
+                        continue;
+                    }
+                    (EscState::Ground | EscState::Esc, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) => {
+                        self.esc = EscState::Str;
+                        continue;
+                    }
+                    (EscState::Str | EscState::StrEsc, 0x9c) => {
+                        self.esc = EscState::Ground;
+                        continue;
+                    }
+                    (EscState::Ground, _) => self.visible(0xc2),
+                    _ => {}
+                }
+            }
+            if b == 0xc2 {
+                self.c2 = true;
+                continue;
+            }
+            match self.esc {
+                EscState::Ground => match b {
+                    0x1b => self.esc = EscState::Esc,
+                    b'\r' => self.cr = true,
+                    b'\n' => self.end_line(),
+                    _ => self.visible(b),
+                },
+                EscState::Esc => match b {
+                    0x20..=0x2f => {}
+                    b'[' => self.esc = EscState::Csi,
+                    b']' | b'P' | b'X' | b'^' | b'_' => self.esc = EscState::Str,
+                    b'\n' => {
+                        self.esc = EscState::Ground;
+                        self.end_line();
+                    }
+                    _ => self.esc = EscState::Ground,
+                },
+                EscState::Csi => match b {
+                    0x40..=0x7e => self.esc = EscState::Ground,
+                    b'\n' => self.end_line(),
+                    b'\r' => self.cr = true,
+                    _ => {}
+                },
+                EscState::Str => match b {
+                    0x07 => self.esc = EscState::Ground,
+                    0x1b => self.esc = EscState::StrEsc,
+                    _ => {}
+                },
+                EscState::StrEsc => match b {
+                    b'\\' => self.esc = EscState::Ground,
+                    0x1b => {}
+                    _ => self.esc = EscState::Str,
+                },
+            }
+        }
+    }
+    /// A byte the terminal shows: after a `\r`, it starts the line afresh.
+    fn visible(&mut self, b: u8) {
+        if std::mem::take(&mut self.cr) {
+            self.line.clear();
+        }
+        if self.line.len() < LINE_HOLD {
+            self.line.push(b);
+        }
+    }
+    fn end_line(&mut self) {
+        self.cr = false;
+        let line = std::mem::take(&mut self.line);
+        if let Some(s) = summary_of(&line) {
+            if let Some(slot) = &self.shared {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+            }
+            self.last = Some(s);
+        }
+    }
+    pub fn finish(mut self) -> Option<String> {
+        if !self.line.is_empty() {
+            self.end_line();
+        }
+        self.last
+    }
+}
+
+/// The line, cleaned, if it is a `SUMMARY` line; bounded to [`SUMMARY_MAX`] bytes.
+pub fn summary_of(line: &[u8]) -> Option<String> {
+    // Escape sequences out first, so a \r inside one (an OSC title, say) can't choose what counts.
+    let line = strip_ansi(line);
+    let line = &line[..];
+    let visible = match line.iter().rposition(|&b| b == b'\r') {
+        // A trailing \r (CRLF) ends the line; any other shows only what follows it.
+        Some(i) if i + 1 == line.len() => match line[..i].iter().rposition(|&b| b == b'\r') {
+            Some(j) => &line[j + 1..i],
+            None => &line[..i],
+        },
+        Some(i) => &line[i + 1..],
+        None => line,
+    };
+    let text = clean_text(&String::from_utf8_lossy(visible));
+    let text = text.trim();
+    if !is_summary(text) {
+        return None;
+    }
+    Some(bounded(text, SUMMARY_MAX))
+}
+
+/// `SUMMARY` followed by `:`, a space, `(` or nothing: `SUMMARYX` is not one.
+pub fn is_summary(s: &str) -> bool {
+    s.strip_prefix("SUMMARY").is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ', '(']))
+}
+
+/// `s` cut to at most `max` bytes at a character boundary, with `…` when cut.
+pub fn bounded(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max - '…'.len_utf8();
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// Takes out ANSI escape sequences: CSI (`ESC [` … final byte); OSC (`ESC ]`), DCS (`ESC P`), SOS
+/// (`ESC X`), PM (`ESC ^`) and APC (`ESC _`), each through BEL or `ESC \\`, payload and all; their
+/// 8-bit C1 forms; and any other `ESC` with its intermediate bytes and final byte.
+fn strip_ansi(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        // 8-bit C1 forms, as UTF-8 (N3): CSI, and the strings through BEL or ST.
+        if b[i] == 0xc2 && matches!(b.get(i + 1), Some(0x9b | 0x90 | 0x98 | 0x9d | 0x9e | 0x9f)) {
+            let csi = b[i + 1] == 0x9b;
+            i += 2;
+            if csi {
+                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                while i < b.len() && b[i] != 0x07 && !(b[i] == 0x1b && b.get(i + 1) == Some(&b'\\')) && !(b[i] == 0xc2 && b.get(i + 1) == Some(&0x9c)) {
+                    i += 1;
+                }
+                i += if b.get(i) == Some(&0x07) { 1 } else { 2 };
+            }
+            continue;
+        }
+        if b[i] != 0x1b {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'[') => {
+                i += 2;
+                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+                i += 2;
+                while i < b.len() && b[i] != 0x07 && !(b[i] == 0x1b && b.get(i + 1) == Some(&b'\\')) {
+                    i += 1;
+                }
+                i += if b.get(i) == Some(&0x1b) { 2 } else { 1 };
+            }
+            _ => {
+                // nF: intermediate bytes, then one final byte (N2).
+                i += 1;
+                while i < b.len() && (0x20..=0x2f).contains(&b[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Every character [`gshank_core::text::is_invisible`] marks out (controls, direction and format
+/// marks, line separators, variation selectors, tag characters that can carry hidden text to an
+/// agent); a tab becomes a space.
+pub fn clean_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            c if gshank_core::text::is_invisible(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// The folder has an ACL (POSIX access or default), which would widen who reads what goes in it.
+fn has_acl(f: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 4096];
+    // SAFETY: a valid descriptor and buffer.
+    let n = unsafe { libc::flistxattr(f.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        // A list too long to read is treated as having one.
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTSUP);
+    }
+    buf[..n as usize].split(|b| *b == 0).any(|a| a == b"system.posix_acl_access" || a == b"system.posix_acl_default")
+}
+
+/// Where a step's output goes when `[root]` names no `log_dir`.
+pub const LOG_DIR: &str = "/var/log/gshank-root-steps";
+
+/// Open the log for step `n`: in `dir` (directly under /var/log), made root's
+/// and checked through a descriptor, never a path a group that writes /var/log could swap. With
+/// `group`, the folder is root:<group> 0750 and the log root:<group> 0640 (root's, so nobody can
+/// rewrite what the step printed); else 0700 and 0600.
+/// A new file each time: an existing name gets the time added. The typed code never reaches it:
+/// it is read before the script starts.
+pub fn open_log(dir: &str, n: u64, group: Option<u32>) -> Result<(std::fs::File, PathBuf), Refused> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    let name = dir.strip_prefix("/var/log/").filter(|n| crate::privileged::plain_name(n)).ok_or_else(|| Refused(format!("{dir} isn't a folder directly under /var/log")))?;
+    let c = |s: &str| CString::new(s).map_err(|_| Refused("a name with a NUL".into()));
+    let at = |fd: libc::c_int, what: &str| -> Result<OwnedFd, Refused> {
+        if fd < 0 {
+            return Err(Refused(format!("{what}: {}", std::io::Error::last_os_error())));
+        }
+        // SAFETY: a descriptor just opened by us and owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: valid C strings.
+    let varlog = at(unsafe { libc::open(c("/var/log")?.as_ptr(), flags) }, "/var/log")?;
+    let cname = c(name)?;
+    let (dmode, fmode, fgid) = match group {
+        Some(g) => (0o750, 0o640, g),
+        None => (0o700, 0o600, 0),
+    };
+    // /var/log is writable by its group (syslog on Ubuntu), which can rename entries there: a folder
+    // found under this name may be someone else's moved in. So an existing folder is never changed,
+    // only taken if it is exactly as this makes it; a new one is made 0700, and given to the group
+    // only once it is open and seen to be that new folder: root's, 0700, empty, no ACL.
+    // SAFETY: as above.
+    let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    let made = unsafe { libc::mkdirat(varlog.as_raw_fd(), cname.as_ptr(), 0o700) } == 0;
+    let d = at(unsafe { libc::openat(varlog.as_raw_fd(), cname.as_ptr(), flags) }, dir)?;
+    let df = std::fs::File::from(d);
+    let md = df.metadata().map_err(|e| io(dir, e))?;
+    let acl = has_acl(&df);
+    if made {
+        let empty = std::fs::read_dir(format!("/proc/self/fd/{}", df.as_raw_fd())).map(|mut r| r.next().is_none()).unwrap_or(false);
+        // Born now: a folder renamed in after mkdirat keeps its older birth time (statx; no birth
+        // time on this filesystem counts as not new).
+        let born_now = md.created().map(|b| b >= t0).unwrap_or(false);
+        if md.uid() != 0 || md.gid() != 0 || md.mode() & 0o7777 != 0o700 || !empty || acl || !born_now {
+            return Err(Refused(format!("{dir} changed between making and opening it; left alone")));
+        }
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::fchown(df.as_raw_fd(), 0, fgid) } != 0 || unsafe { libc::fchmod(df.as_raw_fd(), dmode) } != 0 {
+            return Err(Refused(format!("{dir}: {}", std::io::Error::last_os_error())));
+        }
+    } else if md.uid() != 0 || md.gid() != fgid || md.mode() & 0o7777 != dmode || acl {
+        return Err(Refused(format!("{dir} is there but isn't as gshank-apply-root makes it (root:{fgid} {dmode:o}, no ACL); left alone")));
+    }
+    let mut file = format!("step-{n}.log");
+    for _ in 0..2 {
+        let cf = c(&file)?;
+        // SAFETY: valid descriptor and C string; a new plain file only.
+        let fd = unsafe { libc::openat(df.as_raw_fd(), cf.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600) };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+            file = format!("step-{n}.{}.log", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            continue;
+        }
+        let f = std::fs::File::from(at(fd, &format!("{dir}/{file}"))?);
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::fchown(f.as_raw_fd(), 0, fgid) } != 0 || unsafe { libc::fchmod(f.as_raw_fd(), fmode) } != 0 {
+            return Err(Refused(format!("{dir}/{file}: {}", std::io::Error::last_os_error())));
+        }
+        return Ok((f, Path::new(dir).join(file)));
+    }
+    Err(Refused(format!("{dir}: step-{n}.log is there already, twice over")))
+}
+
+/// Where `gshank-apply-root` records how root steps ended (docs/root-step-done.md):
+/// root's folder (0755) and file (0644), so the receiver reports it but can't write it.
+pub const DONE_FILE: &str = "/services/greenshank-receive/root-steps/done.json";
+/// [`DONE_FILE`] under the receiver's folder `root` (the same path when `root` is the real one).
+pub fn done_file(root: &Path) -> std::path::PathBuf {
+    root.join("root-steps/done.json")
+}
+/// The most endings kept.
+pub const DONE_KEEP: usize = 20;
+/// The largest record read.
+const DONE_MAX: u64 = 16 * 1024;
+
+/// How one root step ended on this host.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Ending {
+    pub step: u64,
+    /// `shown` (used up and shown; no answer yet, or the session was lost), `declined`, `ran`
+    /// or `failed`.
+    pub outcome: String,
+    pub at: u64,
+    /// How the script ended, for `ran` and `failed`: `exit <n>` or `signal <n>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    /// Its last `SUMMARY` line, cleaned and at most [`SUMMARY_MAX`] bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// `false` when the script's output wasn't copied (no log could be made), so no `SUMMARY`
+    /// line could be looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied: Option<bool>,
+}
+
+/// The words an ending may have.
+pub const OUTCOMES: [&str; 4] = ["shown", "declined", "ran", "failed"];
+
+/// The record's endings: only from a plain file owned by `owner` (root; None in tests), at
+/// most [`DONE_MAX`] bytes, and only entries with a known outcome. Anything else: none.
+pub fn read_endings(p: &Path, owner: Option<u32>) -> Vec<Ending> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p) else { return vec![] };
+    let Ok(md) = f.metadata() else { return vec![] };
+    if !md.is_file() || owner.is_some_and(|o| md.uid() != o) {
+        return vec![];
+    }
+    let mut text = String::new();
+    if f.take(DONE_MAX).read_to_string(&mut text).is_err() {
+        return vec![];
+    }
+    let mut v: Vec<Ending> = serde_json::from_str(&text).unwrap_or_default();
+    v.retain(|e| OUTCOMES.contains(&e.outcome.as_str()));
+    // Root wrote them cleaned; cleaned again here, as the receiver passes them on.
+    for e in &mut v {
+        e.exit = e.exit.take().filter(|x| exit_ok(x));
+        e.summary = e.summary.take().map(|s| bounded(clean_text(&s).trim(), SUMMARY_MAX)).filter(|s| is_summary(s));
+    }
+    v.truncate(DONE_KEEP);
+    v
+}
+
+/// `exit <n>` or `signal <n>`, nothing else.
+pub fn exit_ok(x: &str) -> bool {
+    let n = x.strip_prefix("exit ").or_else(|| x.strip_prefix("signal "));
+    n.is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// How a script's status reads in an [`Ending`].
+pub fn exit_word(s: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (s.code(), s.signal()) {
+        (Some(c), _) => format!("exit {c}"),
+        (None, Some(n)) => format!("signal {n}"),
+        _ => "exit 255".into(),
+    }
+}
+
+/// Record that step `step` ended with `outcome` at `at`: replaces that step's earlier entry,
+/// keeps the newest [`DONE_KEEP`], and writes the file whole (0644) in its folder (0755, made
+/// if missing). Root only.
+pub fn note_ending(p: &Path, step: u64, outcome: &str, at: u64) -> Result<(), Refused> {
+    note_ending_with(p, Ending { step, outcome: outcome.to_string(), at, exit: None, summary: None, copied: None })
+}
+
+/// [`note_ending`] with how the script ended and its `SUMMARY` line. The file stays under
+/// [`DONE_MAX`] (the oldest go first), so every receiver can read it whole.
+pub fn note_ending_with(p: &Path, e: Ending) -> Result<(), Refused> {
+    let step = e.step;
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = p.parent().ok_or_else(|| Refused("the endings record has no folder".into()))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir).map_err(|e| io("the endings folder", e))?;
+    // Root's own plain folder that only it writes, and 0755 whatever the umask (sudo keeps the
+    // caller's, often 027, which would hide the record from the receiver for good).
+    let md = std::fs::symlink_metadata(dir).map_err(|e| io("the endings folder", e))?;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    if !md.is_dir() || md.uid() != me {
+        return Err(Refused(format!("{} isn't a folder of this account's own", dir.display())));
+    }
+    if md.mode() & 0o7777 != 0o755 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).map_err(|e| io("the endings folder", e))?;
+    }
+    let mut v = read_endings(p, None);
+    v.retain(|e| e.step != step);
+    let e = Ending { exit: e.exit.filter(|x| exit_ok(x)), summary: e.summary.map(|s| bounded(clean_text(&s).trim(), SUMMARY_MAX)), ..e };
+    v.insert(0, e);
+    v.truncate(DONE_KEEP);
+    while v.len() > 1 && serde_json::to_string(&v).expect("plain").len() as u64 >= DONE_MAX {
+        v.pop();
+    }
+    let tmp = dir.join(".done.json.new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|e| io("the endings record", e))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o644)).map_err(|e| io("the endings record", e))?;
+    f.write_all(serde_json::to_string(&v).expect("plain").as_bytes()).and_then(|()| f.sync_all()).map_err(|e| io("the endings record", e))?;
+    std::fs::rename(&tmp, p).map_err(|e| io("the endings record", e))
 }
 
 #[cfg(test)]
 mod tests {
+    /// A scripted terminal for [`ask_tries`].
+    struct Script(Vec<Option<&'static str>>, String, usize);
+    impl super::Asker for Script {
+        fn ask(&mut self, q: &str) -> Result<Option<String>, crate::Refused> {
+            self.1.push_str(q);
+            self.2 += 1;
+            Ok(if self.0.is_empty() { None } else { self.0.remove(0).map(str::to_string) })
+        }
+        fn say(&mut self, s: &str) -> Result<(), crate::Refused> {
+            self.1.push_str(s);
+            Ok(())
+        }
+    }
+
+    fn tries(answers: Vec<Option<&'static str>>, fresh_until: usize) -> (Result<bool, crate::Refused>, Script) {
+        let mut t = Script(answers, String::new(), 0);
+        let checks = std::cell::Cell::new(0);
+        let r = super::ask_tries(
+            &mut t,
+            "Q? ",
+            "Again: ",
+            "the code",
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() > fresh_until { Err(crate::Refused("the approval window has closed".into())) } else { Ok(()) }
+            },
+            |a| a == "right",
+        );
+        (r, t)
+    }
+
+    #[test]
+    fn the_code_prompt_takes_three_tries_and_says_what_was_wrong() {
+        // An Enter before the paste, then the code: it runs.
+        let (r, t) = tries(vec![Some(""), Some("right")], 9);
+        assert!(r.unwrap(), "{}", t.1);
+        assert!(t.1.contains("Nothing was typed. 2 tries left.\nAgain: "), "{}", t.1);
+        // Wrong, wrong, right.
+        let (r, t) = tries(vec![Some("x"), Some("y"), Some("right")], 9);
+        assert!(r.unwrap(), "{}", t.1);
+        assert!(t.1.contains("That isn't the code. 2 tries left.") && t.1.contains("That isn't the code. 1 try left."), "{}", t.1);
+        // Three wrong: no more questions, not run.
+        let (r, t) = tries(vec![Some("x"), Some(""), Some("z"), Some("right")], 9);
+        assert!(!r.unwrap(), "{}", t.1);
+        assert_eq!(t.2, 3, "asked three times only");
+        assert!(t.1.ends_with("That isn't the code.\n"), "{}", t.1);
+        // End of input: stops at once, no more questions.
+        let (r, t) = tries(vec![None, Some("right")], 9);
+        assert!(!r.unwrap(), "{}", t.1);
+        assert_eq!(t.2, 1);
+        // The window closes between tries: refused, not asked again.
+        let (r, t) = tries(vec![Some("x"), Some("right")], 0);
+        assert!(r.unwrap_err().0.contains("window has closed"), "{}", t.1);
+        assert_eq!(t.2, 1);
+        // The right code at once: no check needed before the first.
+        let (r, t) = tries(vec![Some("right")], 0);
+        assert!(r.unwrap() && t.2 == 1);
+        // A terminal that closed: end of input, and the write after it fails; still a plain
+        // "not run", so the step ends declined.
+        struct Closed;
+        impl Asker for Closed {
+            fn ask(&mut self, _: &str) -> Result<Option<String>, crate::Refused> {
+                Ok(None)
+            }
+            fn say(&mut self, _: &str) -> Result<(), crate::Refused> {
+                Err(crate::Refused("/dev/tty: EIO".into()))
+            }
+        }
+        assert!(!ask_tries(&mut Closed, "q", "again", "the code", || Ok(()), |_| true).unwrap());
+    }
+
+    /// A terminal that went away (a dropped session) after its first write.
+    struct Gone(usize);
+    impl Write for Gone {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("EIO"));
+            }
+            self.0 -= 1;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_steps_output_goes_to_the_terminal_and_the_log_and_the_log_outlasts_the_terminal() {
+        // Small reads, as a pipe gives them.
+        struct Drip(Vec<u8>, usize);
+        impl Read for Drip {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                let n = (self.0.len() - self.1).min(3).min(b.len());
+                b[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let text = b"ok 1/2 first\nSTOP: second\nSUMMARY: STOP x\n".to_vec();
+        let (mut term, mut log) = (vec![], vec![]);
+        let _ = copy_out(Drip(text.clone(), 0), &mut term, &mut log, Default::default());
+        assert_eq!((term.as_slice(), log.as_slice()), (text.as_slice(), text.as_slice()));
+        let mut log = vec![];
+        let _ = copy_out(Drip(text.clone(), 0), Gone(2), &mut log, Default::default());
+        assert_eq!(log, text, "the log has everything after the terminal went");
+    }
+
     use super::*;
+
+    /// A writer that is still sending after the tar's end marker, as git's padding can be.
+    fn late_writer(tar: &Path) -> std::process::Child {
+        std::process::Command::new("sh").args(["-c", "cat \"$1\"; sleep 0.3; head -c 262144 /dev/zero", "sh"]).arg(tar).stdout(Stdio::piped()).spawn().unwrap()
+    }
+
+    #[test]
+    fn the_whole_export_is_read_so_git_never_dies_of_a_closed_pipe() {
+        let t = tempfile::tempdir().unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, "a.txt", &b"hello"[..]).unwrap();
+        std::fs::write(t.path().join("t.tar"), b.into_inner().unwrap()).unwrap();
+        // Reading only to the end marker closes the pipe early: the writer dies of SIGPIPE.
+        let (d1, d2) = (t.path().join("d1"), t.path().join("d2"));
+        std::fs::create_dir(&d1).unwrap();
+        let mut c = late_writer(&t.path().join("t.tar"));
+        unpack_tree(c.stdout.take().unwrap(), &d1).unwrap();
+        assert!(!c.wait().unwrap().success(), "the old way leaves the writer to fail");
+        std::fs::create_dir(&d2).unwrap();
+        let mut c = late_writer(&t.path().join("t.tar"));
+        unpack_all(c.stdout.take().unwrap(), &d2).unwrap();
+        assert!(c.wait().unwrap().success());
+        assert_eq!(std::fs::read(d2.join("a.txt")).unwrap(), b"hello");
+        // git's output is bytes, and endless output is refused without being held.
+        assert_eq!(run_git(Command::new("printf").arg("a\\0b"), "t").unwrap(), b"a\0b");
+        let e = run_git(Command::new("sh").args(["-c", "cat /dev/zero"]), "endless").unwrap_err();
+        assert!(e.0.contains("endless said too much"), "{}", e.0);
+        assert!(run_git(Command::new("sh").args(["-c", "echo no >&2; exit 3"]), "t").unwrap_err().0.contains("t failed: no"));
+        // A refusal mid-tree reads no further, and endless bytes after the marker are refused.
+        let mut raw = tar::Header::new_gnu();
+        raw.as_mut_bytes()[..4].copy_from_slice(b"../x");
+        raw.set_size(0);
+        raw.set_entry_type(tar::EntryType::Regular);
+        raw.set_cksum();
+        std::fs::write(t.path().join("odd.tar"), raw.as_bytes()).unwrap();
+        for (tar, d, why) in [("odd.tar", "d3", "odd path"), ("t.tar", "d4", "past its end")] {
+            std::fs::create_dir(t.path().join(d)).unwrap();
+            let mut c = std::process::Command::new("sh").args(["-c", "cat \"$1\"; cat /dev/zero", "sh"]).arg(t.path().join(tar)).stdout(Stdio::piped()).spawn().unwrap();
+            let e = unpack_all(c.stdout.take().unwrap(), &t.path().join(d)).unwrap_err();
+            assert!(e.0.contains(why), "{tar}: {}", e.0);
+            c.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_last_summary_line_is_kept_cleaned_and_bounded_and_nothing_else() {
+        let scan = |chunks: &[&[u8]]| {
+            let mut s = SummaryScan::default();
+            for c in chunks {
+                s.feed(c);
+            }
+            s.finish()
+        };
+        assert_eq!(scan(&[b"step 1\nSUMMARY: first\nsecret=abc\n", b"SUMMARY: OK sec", b"ond\nafter\n"]), Some("SUMMARY: OK second".into()));
+        assert_eq!(scan(&[b"no summary here\n  SUMMARY (paste this back): later\n"]), Some("SUMMARY (paste this back): later".into()), "starts with the word after trimming");
+        assert_eq!(scan(&[b"SUMMARYish later\nSUMMARYX: forged\n"]), None, "the word must end: ':', a space, '(' or the line's end");
+        assert_eq!(scan(&[b"SUMMARY\n"]), Some("SUMMARY".into()));
+        assert_eq!(scan(&[b"nothing\nat all"]), None);
+        assert_eq!(scan(&[b"x\nSUMMARY: at the end without a newline"]), Some("SUMMARY: at the end without a newline".into()));
+        assert_eq!(scan(&[b"\x1b[1;32mSUMMARY\x1b[0m: OK\x1b]0;title\x07 done\r\n"]), Some("SUMMARY: OK done".into()), "ANSI and CRLF out");
+        assert_eq!(scan(&[b"SUMMARY: overwritten\rprogress 50%\n"]), None, "a \\r shows only what follows it");
+        assert_eq!(scan(&[b"SUMMARY:\x07 bell\x00 nul\x7f del\x1b\n"]), Some("SUMMARY: bell nul del".into()), "C0, DEL and a lone ESC out");
+        let s = scan(&["SUMMARY: bidi \u{202e}gnp.exe\u{202c} ok\n".as_bytes()]).unwrap();
+        assert_eq!(s, "SUMMARY: bidi gnp.exe ok");
+        let long = format!("SUMMARY: {}\n", "é".repeat(400));
+        let s = scan(&[long.as_bytes()]).unwrap();
+        assert!(s.len() <= SUMMARY_MAX && s.ends_with('…'), "{}", s.len());
+        let huge = format!("{}\nSUMMARY: short\n", "x".repeat(100_000));
+        assert_eq!(scan(&[huge.as_bytes()]), Some("SUMMARY: short".into()));
+        // What the scan reports is what a terminal shows.
+        let past = format!("SUMMARY: forged {}\rSUMMARY: real\n", "x".repeat(5000));
+        assert_eq!(scan(&[past.as_bytes()]), Some("SUMMARY: real".into()), "a \\r past the held length still starts the line afresh");
+        let past_crlf = format!("SUMMARY: long {}\r\n", "x".repeat(5000));
+        assert!(scan(&[past_crlf.as_bytes()]).is_some_and(|s| s.starts_with("SUMMARY: long")), "CRLF past the held length keeps the line");
+        assert_eq!(scan(&[b"\x1b]0;\rSUMMARY: invisible\x07\n"]), None, "an OSC payload, with a \\r inside, is no line");
+        assert_eq!(scan(&[b"\x1bPSUMMARY: in dcs\x1b\\\n"]), None, "DCS");
+        assert_eq!(scan(&[b"\x1bXSUMMARY: sos\x1b\\\n\x1b^SUMMARY: pm\x1b\\\n\x1b_SUMMARY: apc\x07\n"]), None, "SOS, PM and APC");
+        assert_eq!(scan(&[b"\x1b_hidden\x1b\\SUMMARY: shown\n"]), Some("SUMMARY: shown".into()), "what follows the string stays");
+        let hidden = scan(&["SUMMARY: OK\u{e0049}\u{e0067}\u{e006e} \u{2028}a\u{061c}b\u{00ad}c\u{206a}d\u{fe0f}\n".as_bytes()]).unwrap();
+        assert_eq!(hidden, "SUMMARY: OK abcd", "tag characters, separators, marks and selectors go");
+        // Escape sequences that hide a SUMMARY line.
+        let osc = format!("\x1b]0;{}\rSUMMARY: forged\x07\n", "x".repeat(5000));
+        assert_eq!(scan(&[osc.as_bytes()]), None, "a \\r inside an OSC past the held length is payload");
+        let split: Vec<&[u8]> = osc.as_bytes().chunks(7).collect();
+        assert_eq!(scan(&split), None, "the same, a few bytes a read");
+        assert_eq!(scan(&[b"\x1b(SUMMARY: forged\n"]), None, "ESC ( takes its final byte");
+        assert_eq!(scan(&["\u{9d}0;\rSUMMARY: c1\x07\n".as_bytes()]), None, "an 8-bit OSC");
+        assert_eq!(scan(&["\u{90}SUMMARY: dcs\u{9c}\n".as_bytes()]), None, "an 8-bit DCS through an 8-bit ST");
+        assert_eq!(scan(&["\u{9b}31mSUMMARY: OK c1\u{9b}0m\n".as_bytes()]), Some("SUMMARY: OK c1".into()), "an 8-bit CSI goes, the text stays");
+        assert_eq!(scan(&[b"\x1b[32mSUMMARY: OK", b" green\x1b[0m\n"]), Some("SUMMARY: OK green".into()), "colour split across reads");
+        assert_eq!(scan(&["SUMMARY: £5 ok\n".as_bytes()]), Some("SUMMARY: £5 ok".into()), "0xC2 in plain text stays");
+        assert_eq!(summary_of(b"\x1b(SUMMARY: forged"), None, "ESC ( in summary_of");
+        assert_eq!(summary_of("\u{9d}0;\rSUMMARY: c1\x07".as_bytes()), None, "N3 in summary_of");
+    }
+
+    #[test]
+    fn a_shared_scan_keeps_what_it_found_for_a_caller_that_stops_waiting() {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut s = SummaryScan::sharing(slot.clone());
+        s.feed(b"SUMMARY: OK one\nstill going");
+        assert_eq!(slot.lock().unwrap().as_deref(), Some("SUMMARY: OK one"), "seen before the copy ends");
+        drop(s);
+    }
+
+    #[test]
+    fn copy_out_returns_the_summary_and_still_copies_everything() {
+        let (mut term, mut log) = (Vec::new(), Vec::new());
+        let text = b"a\nSUMMARY: OK it\nb\n".to_vec();
+        let got = copy_out(std::io::Cursor::new(text.clone()), &mut term, &mut log, Default::default());
+        assert_eq!((got.as_deref(), term, log), (Some("SUMMARY: OK it"), text.clone(), text));
+    }
+
+    #[test]
+    fn an_ending_carries_its_exit_and_summary_and_the_record_stays_readable() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("root-steps/done.json");
+        note_ending_with(
+            &p,
+            Ending { step: 7, outcome: "ran".into(), at: 3, exit: Some("exit 0".into()), summary: Some("SUMMARY: OK \x1b[31mred\x1b[0m".into()), copied: Some(true) },
+        )
+        .unwrap();
+        let got = read_endings(&p, None);
+        assert_eq!((got[0].exit.as_deref(), got[0].summary.as_deref()), (Some("exit 0"), Some("SUMMARY: OK [31mred[0m")), "control characters out (ESC); the rest stays as text");
+        note_ending_with(&p, Ending { step: 8, outcome: "failed".into(), at: 4, exit: Some("exit 1; rm -rf /".into()), summary: Some("not a summary".into()), copied: Some(true) })
+            .unwrap();
+        let got = read_endings(&p, None);
+        assert_eq!((got[0].step, got[0].exit.as_deref(), got[0].summary.as_deref()), (8, None, None));
+        // Twenty endings, each with the longest summary of characters JSON escapes: still under the cap.
+        for n in 0..25 {
+            note_ending_with(
+                &p,
+                Ending {
+                    step: 100 + n,
+                    outcome: "ran".into(),
+                    at: n,
+                    exit: Some("signal 15".into()),
+                    summary: Some(format!("SUMMARY: {}", "\"\\".repeat(200))),
+                    copied: Some(true),
+                },
+            )
+            .unwrap();
+        }
+        assert!(std::fs::metadata(&p).unwrap().len() < DONE_MAX);
+        let got = read_endings(&p, None);
+        assert!(!got.is_empty() && got[0].step == 124 && got.iter().all(|e| e.summary.as_ref().is_none_or(|s| s.len() <= SUMMARY_MAX)));
+        // An older record (no exit, no summary) still reads.
+        std::fs::write(&p, r#"[{"step":1,"outcome":"ran","at":1}]"#).unwrap();
+        assert_eq!(read_endings(&p, None)[0].summary, None);
+        assert!(exit_ok("exit 0") && exit_ok("signal 9") && !exit_ok("exit") && !exit_ok("exit -1") && !exit_ok("exit 1234"));
+    }
+
+    #[test]
+    fn endings_keep_the_newest_one_per_step_and_drop_unknown_words() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("root-steps/done.json");
+        assert!(read_endings(&p, None).is_empty());
+        note_ending(&p, 59, "shown", 10).unwrap();
+        note_ending(&p, 59, "ran", 11).unwrap();
+        note_ending(&p, 60, "declined", 12).unwrap();
+        assert_eq!(
+            read_endings(&p, None),
+            vec![
+                Ending { step: 60, outcome: "declined".into(), at: 12, exit: None, summary: None, copied: None },
+                Ending { step: 59, outcome: "ran".into(), at: 11, exit: None, summary: None, copied: None }
+            ]
+        );
+        for n in 0..30 {
+            note_ending(&p, 100 + n, "failed", n).unwrap();
+        }
+        assert_eq!(read_endings(&p, None).len(), DONE_KEEP);
+        std::fs::write(&p, r#"[{"step":1,"outcome":"approved","at":1},{"step":2,"outcome":"ran","at":2}]"#).unwrap();
+        assert_eq!(read_endings(&p, None).len(), 1, "an unknown word is dropped");
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        assert!(read_endings(&p, Some(me + 1)).is_empty(), "only root's file counts");
+        std::fs::write(&p, "not json").unwrap();
+        assert!(read_endings(&p, None).is_empty());
+    }
     use crate::passkey::testkit::{Knobs, ORIGIN, assertion, key, pinned};
 
     const NOW: u64 = 1_793_440_000;
@@ -1040,7 +1927,7 @@ mod e2e {
     use crate::serve::{Outcome, Paths, serve};
 
     const NOW: u64 = 1_793_440_000;
-    const SCRIPT: &str = "#!/bin/bash\nset -eu\nout=$1; shift\n{ env | sort; echo \"args=$*\"; echo \"pwd=$(pwd)\"; echo \"umask=$(umask)\"; } > \"$out\"\n";
+    const SCRIPT: &str = "#!/bin/bash\nset -eu\nout=$1; shift\n{ env | sort; echo \"args=$*\"; echo \"pwd=$(pwd)\"; echo \"umask=$(umask)\"; } > \"$out\"\necho said; echo warned >&2; echo \"SUMMARY: OK $out\"\n";
 
     struct Rig {
         _d: tempfile::TempDir,
@@ -1087,6 +1974,7 @@ mod e2e {
             run_dir: dir.join("run"),
             root_requests: true,
             sealing: dir.join("sealing"),
+            root_steps_done: dir.join("root-steps/done.json"),
             seal_here: None,
         };
         let toml = format!(
@@ -1200,7 +2088,7 @@ mod e2e {
         assert!(!shown.contains("REPLACES THE CHECKER"));
         burn(&mut record, &p);
         confirm(&mut record, &p);
-        assert!(execute(&p, "alice").unwrap().success());
+        assert!(execute(&p, "alice", None).unwrap().0.success());
         let out = std::fs::read_to_string(r.dir.join("out-1")).unwrap();
         let env: Vec<&str> = out.lines().filter(|l| !l.starts_with("args=") && !l.starts_with("pwd=") && !l.starts_with("umask=")).collect();
         // bash itself adds PWD, SHLVL and _; nothing else of the caller's gets through.
@@ -1210,6 +2098,18 @@ mod e2e {
         assert!(out.contains(&format!("STAGE={}\n", p.tree.display())), "{out}");
         assert!(out.contains("args=--check a=b\npwd=/\numask=0022\n"), "{out}");
         assert_eq!(std::fs::read_to_string(p.tree.join("scripts/x.sh")).unwrap(), SCRIPT, "STAGE holds the commit's tree");
+        // With a log: stdout and stderr, in the order written, and the script still runs as it did.
+        let log = tempfile::tempfile().unwrap();
+        let mut back = log.try_clone().unwrap();
+        let (ran, copied, last) = execute(&p, "alice", Some(log)).unwrap();
+        assert!(ran.success() && copied);
+        let mut kept = String::new();
+        std::io::Seek::rewind(&mut back).unwrap();
+        back.read_to_string(&mut kept).unwrap();
+        let sum = format!("SUMMARY: OK {}", r.dir.join("out-1").display());
+        assert_eq!(kept, format!("said\nwarned\n{sum}\n"));
+        assert_eq!(last.as_deref(), Some(bounded(&sum, SUMMARY_MAX).as_str()), "the step's last SUMMARY line comes back");
+        assert!(std::fs::read_to_string(r.dir.join("out-1")).unwrap().contains("args=--check a=b\n"));
         let mode = |q: &Path| std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(q).unwrap()) & 0o777;
         assert_eq!(mode(&p.tree), 0o700, "the copy is root's alone");
 
@@ -1243,6 +2143,8 @@ mod e2e {
         assert_eq!(r.send(&st1, &st1, 1, &b1, NOW).outcome, Outcome::RootStepWaiting);
         let status = serve(&r.p, "status", &mut std::io::Cursor::new(vec![]), NOW, true);
         let d = status.detail.unwrap();
+        assert_eq!(d["root_projects"], serde_json::Value::Null, "no list: any project");
+        assert_eq!(d["takes_root"], serde_json::Value::Bool(true), "the rig's root section is there");
         assert_eq!((d["root_step"]["step"].as_u64(), d["root_step"]["project"].as_str()), (Some(1), Some("auth")), "status says which step waits");
 
         let mut record = Record::default();
@@ -1296,6 +2198,9 @@ mod e2e {
         let st4 = r.step(4, &c3).to_text();
         let rep = r.send(&st4, &st4, 1, &r.bundle("b4"), NOW);
         assert!(rep.outcome == Outcome::Refused && rep.message.contains("only from greenshank"), "{}", rep.message);
+        // The status says the list, so the server can refuse such a step when it is asked for.
+        let status = serve(&r.p, "status", &mut std::io::Cursor::new(vec![]), NOW, true);
+        assert_eq!(status.detail.unwrap()["root_projects"], serde_json::json!(["greenshank"]));
         std::fs::write(&r.p.settings, format!("{toml}projects = [\"auth\"]\n")).unwrap();
         r.settings = Settings::load(&r.p.settings).unwrap();
         assert_eq!(r.send(&st4, &st4, 1, &r.bundle("b4"), NOW).outcome, Outcome::RootStepWaiting);

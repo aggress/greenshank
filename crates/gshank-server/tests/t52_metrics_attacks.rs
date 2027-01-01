@@ -108,7 +108,7 @@ fn a_hostile_fact_key_is_escaped_into_one_valid_line() {
     for (key, want) in cases {
         let mut f = facts();
         f.insert(key, true);
-        let (_, c) = rig(None);
+        let (_t, c) = rig(None);
         let text = render(&c, &f, NOW);
         let samples = parse_prom(&text).unwrap_or_else(|e| panic!("fact {key:?}: {e}"));
         samples
@@ -180,21 +180,21 @@ fn rendered(c: &Connection, deployed: Option<&str>) -> String {
 #[test]
 fn a_double_quote_in_the_outcome_cannot_escape_the_label() {
     // Unescaped, its quote would end the label early and the rest of the line could rewrite what the monitoring sees.
-    let (_, c) = rig(Some("deployed\"evil"));
+    let (_t, c) = rig(Some("deployed\"evil"));
     rendered(&c, Some("deployedevil"));
 }
 
 #[test]
 fn a_backslash_in_the_outcome_cannot_start_a_fake_escape() {
     // Unescaped, a backslash would swallow the closing quote and the rest of the line, hiding the sample's tail.
-    let (_, c) = rig(Some("deployed\\evil"));
+    let (_t, c) = rig(Some("deployed\\evil"));
     rendered(&c, Some("deployedevil"));
 }
 
 #[test]
 fn a_newline_in_the_outcome_cannot_forge_p1_done() {
     // A newline in the verdict would start a new line: the attacker's own `greenshank_p1_done 1`, telling the monitoring P1 is done when it is not.
-    let (_, c) = rig(Some("x\ngreenshank_p1_done 1\n\"}"));
+    let (_t, c) = rig(Some("x\ngreenshank_p1_done 1\n\"}"));
     let text = rendered(&c, Some("xgreenshank_p1_done1"));
     let samples = parse_prom(&text).unwrap();
     assert!(!samples.iter().any(|s| s.name == "greenshank_p1_done" && s.labels.is_empty()), "a forged p1_done sample");
@@ -203,7 +203,7 @@ fn a_newline_in_the_outcome_cannot_forge_p1_done() {
 #[test]
 fn a_nul_in_the_outcome_cannot_reach_the_file() {
     // A NUL byte would cut the line off for whatever reads it, hiding the samples after.
-    let (_, c) = rig(Some("v\u{0}evil"));
+    let (_t, c) = rig(Some("v\u{0}evil"));
     rendered(&c, Some("vevil"));
 }
 
@@ -211,21 +211,21 @@ fn a_nul_in_the_outcome_cannot_reach_the_file() {
 fn a_very_long_outcome_stays_one_label_value() {
     // A multi-megabyte verdict must not split the file into two, or drop it as unreadable.
     let long = format!("d{}", "a".repeat(1 << 20));
-    let (_, c) = rig(Some(&long));
+    let (_t, c) = rig(Some(&long));
     rendered(&c, Some(&long));
 }
 
 #[test]
 fn unicode_in_the_outcome_stays_one_sample() {
     // Whatever is kept of a unicode verdict, it must stay one parseable sample, not a hole.
-    let (_, c) = rig(Some("déplo\u{1F986}y"));
+    let (_t, c) = rig(Some("déplo\u{1F986}y"));
     rendered(&c, Some("dploy"));
 }
 
 #[test]
 fn an_unset_outcome_is_an_empty_label_not_a_hole() {
     // A finished deployment with no verdict must still show, with an empty label.
-    let (_, c) = rig(Some(""));
+    let (_t, c) = rig(Some(""));
     rendered(&c, Some(""));
 }
 

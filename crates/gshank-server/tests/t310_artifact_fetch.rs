@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gshank_server::config::{Config, Role, User};
+use gshank_server::config::{BuildReads, Config, Role, User};
 
 fn my_uid() -> u32 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -46,6 +46,11 @@ struct Server {
 /// Builds: 1 mon's (good, 8 MiB, so a download can be held open), 2 hello's (good),
 /// 3 hello's (failed), 4 mon's (queued), 5 mon's (good, its file then deleted).
 fn start(me_as: &str) -> Server {
+    start_with(me_as, None)
+}
+
+/// As [`start`], with a `[build_reads]` section.
+fn start_with(me_as: &str, build_reads: Option<BuildReads>) -> Server {
     use gshank_server::db;
     let d = tempfile::tempdir().unwrap();
     let sock = d.path().join("cli.sock");
@@ -71,9 +76,20 @@ fn start(me_as: &str) -> Server {
     db::new_build(&c, "mon", "3123456789abcdef0123456789abcdef01234567", "v3", "alice", now).unwrap();
     let gone = good("mon", "4123456789abcdef0123456789abcdef01234567", b"deleted later");
     std::fs::remove_file(artifacts.join(format!("{gone}.tar.zst"))).unwrap();
+    // Build 6: a good build of hello that the reader asked for itself, not one hello released.
+    let mine = db::new_build(&c, "hello", "6123456789abcdef0123456789abcdef01234567", "reads-test", "agent-reads", now).unwrap();
+    let hex = blake3::hash(b"any commit").to_hex().to_string();
+    std::fs::write(artifacts.join(format!("{hex}.tar.zst")), b"any commit").unwrap();
+    db::finish_build(&c, mine, true, Some(&format!("blake3:{hex}")), None, "ok", now).unwrap();
+    // Build 7: a good build of hello released by its tag.
+    let tagged = db::new_build(&c, "hello", "7123456789abcdef0123456789abcdef01234567", "v7", "tag-poller", now).unwrap();
+    let hex = blake3::hash(b"tagged").to_hex().to_string();
+    std::fs::write(artifacts.join(format!("{hex}.tar.zst")), b"tagged").unwrap();
+    db::finish_build(&c, tagged, true, Some(&format!("blake3:{hex}")), None, "ok", now).unwrap();
     drop(c);
     let config = Config {
         root_steps: Default::default(),
+        build_reads,
         mesh: None,
         socket: sock.clone(),
         db: dbp.clone(),
@@ -87,6 +103,7 @@ fn start(me_as: &str) -> Server {
         users: BTreeMap::from([
             ("alice".to_string(), Role::Owner.into()),
             ("agent".to_string(), Role::Agent.into()),
+            ("agent-reads".to_string(), Role::Agent.into()),
             ("agent-mon".to_string(), User { role: Role::Agent, projects: Some(["mon".to_string()].into()) }),
             ("agent-two".to_string(), User { role: Role::Agent, projects: Some(["mon".to_string(), "hello".to_string()].into()) }),
         ]),
@@ -150,7 +167,9 @@ fn nothing_but_its_own_good_builds_and_never_for_an_unscoped_agent() {
     let s = start("agent");
     for id in [1, 2] {
         assert_eq!(get(&s.sock, "GET", &format!("/v1/builds/{id}")).0, 200, "it still reads the record");
-        assert_eq!(get(&s.sock, "GET", &format!("/v1/builds/{id}/artifact")).0, 404, "but not the bytes");
+        let (code, _, body) = get(&s.sock, "GET", &format!("/v1/builds/{id}/artifact"));
+        assert_eq!(code, 403, "but not the bytes, and it is told why: {}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("[build_reads]"), "{}", String::from_utf8_lossy(&body));
     }
 }
 
@@ -231,4 +250,78 @@ fn a_project_cancels_only_its_own_queued_build() {
     assert!(String::from_utf8_lossy(&body).contains("\"tag_build\":true"), "the CLI says a tag build isn't built again: {}", String::from_utf8_lossy(&body));
     let a = audit(&s.db);
     assert!(a.iter().any(|r| r.contains(&format!("POST /v1/builds/{q}/cancel")) && r.contains(&format!("build {q}: cancelled")) && r.ends_with(" 200")), "{a:?}");
+}
+
+// One named agent account may save another project's RELEASE builds only while that
+// project is named in [build_reads]; every such read is audited as one.
+
+fn reads(projects: &[&str]) -> Option<BuildReads> {
+    Some(BuildReads { reader: "agent-reads".into(), projects: projects.iter().map(|p| p.to_string()).collect() })
+}
+
+#[test]
+fn the_reader_saves_a_granted_projects_good_release_build_and_the_read_is_audited() {
+    let s = start_with("agent-reads", reads(&["hello"]));
+    let (code, _, body) = get(&s.sock, "GET", "/v1/builds/2/artifact");
+    assert_eq!((code, body.as_slice()), (200, b"hello's artifact".as_slice()));
+    let rows = audit(&s.db);
+    assert!(
+        rows.iter().any(|r| r.contains("GET /v1/builds/2/artifact") && r.contains("(by [build_reads]: hello's build 2, v1)") && r.ends_with(" 200")),
+        "who, which project and build, and (by the row's time) when: {rows:?}"
+    );
+    // Not a failed build of the granted project, nor one not built, nor a project not granted.
+    assert_eq!(get(&s.sock, "GET", "/v1/builds/3/artifact").0, 404, "a failed build");
+    let (code, _, body) = get(&s.sock, "GET", "/v1/builds/1/artifact");
+    assert_eq!(code, 403, "mon isn't granted: {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("may not save mon's builds: that needs mon's leave"), "{}", String::from_utf8_lossy(&body));
+    assert!(audit(&s.db).iter().any(|r| r.contains("GET /v1/builds/1/artifact") && r.ends_with(" 403")), "a refusal is audited too");
+}
+
+#[test]
+fn the_grant_reads_only_builds_the_project_released() {
+    let s = start_with("agent-reads", reads(&["hello"]));
+    let (code, _, body) = get(&s.sock, "GET", "/v1/builds/6/artifact");
+    assert_eq!(code, 404, "a build the reader asked for itself: {}", String::from_utf8_lossy(&body));
+    assert!(!body.windows(10).any(|w| w == b"any commit"), "nothing of it sent");
+    let (code, _, body) = get(&s.sock, "GET", "/v1/builds/7/artifact");
+    assert_eq!((code, body.as_slice()), (200, b"tagged".as_slice()), "one released by its tag");
+}
+
+#[test]
+fn a_granted_read_that_cant_be_audited_sends_nothing() {
+    let s = start_with("agent-reads", reads(&["hello"]));
+    let c = rusqlite::Connection::open(&s.db).unwrap();
+    c.execute_batch("CREATE TRIGGER no_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(FAIL, 'audit refused (test)'); END;").unwrap();
+    let (code, _, body) = get(&s.sock, "GET", "/v1/builds/2/artifact");
+    assert_eq!(code, 503, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("could not be audited; nothing was sent"));
+    assert!(!body.windows(5).any(|w| w == b"hello"), "none of the artifact went out");
+    drop(s);
+}
+
+#[test]
+fn a_revoked_or_empty_grant_reads_nothing() {
+    for grant in [reads(&[]), reads(&["mon"]), None] {
+        let s = start_with("agent-reads", grant.clone());
+        let (code, _, body) = get(&s.sock, "GET", "/v1/builds/2/artifact");
+        assert_eq!(code, 403, "{grant:?}: {}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+fn no_other_account_gains_a_read_from_the_grant() {
+    for who in ["agent", "agent-mon"] {
+        let s = start_with(who, reads(&["hello"]));
+        let code = get(&s.sock, "GET", "/v1/builds/2/artifact").0;
+        assert!(code == 403 || code == 404, "{who}: {code}");
+    }
+}
+
+#[test]
+fn a_check_run_is_never_a_build_to_save() {
+    let s = start_with("agent-reads", reads(&["hello", "mon"]));
+    for p in ["/v1/builds/c-20261231-072929-11df/artifact", "/v1/runs/c-20261231-072929-11df/artifact", "/v1/checks/c-20261231-072929-11df/artifact"] {
+        let code = get(&s.sock, "GET", p).0;
+        assert!((400..500).contains(&code), "{p}: {code}");
+    }
 }

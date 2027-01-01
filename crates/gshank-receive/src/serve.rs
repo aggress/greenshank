@@ -58,6 +58,9 @@ pub struct Paths {
     /// Where the receiver leaves a deploy for root's `seal`: `<sealing>/<env>/` holds the
     /// artifact, the statement and the approval (docs/sealed-releases.md).
     pub sealing: PathBuf,
+    /// Root's record of how the last root steps ended (`gshank-apply-root` writes it),
+    /// reported by `status`.
+    pub root_steps_done: PathBuf,
     /// Tests only: seal in this process instead of through the helper.
     pub seal_here: Option<SealHere>,
 }
@@ -479,7 +482,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// and match its sha256 in the manifest; anything else refuses the deploy. A live file that
 /// can't be read as a plain file counts as changed (`gshank-apply-root` looks closer, as
 /// root).
-fn root_changes(env: &EnvSettings, dir: &Path, live_root: &str) -> Result<Vec<String>, Refused> {
+pub fn root_changes(env: &EnvSettings, dir: &Path, live_root: &str) -> Result<Vec<String>, Refused> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let read = |p: &Path| -> std::io::Result<Vec<u8>> {
@@ -975,15 +978,25 @@ fn status(p: &Paths, now: u64) -> Result<Report, Refused> {
     // once shown.
     let root_step = crate::rootstep::waiting_statement(&p.waiting)
         .and_then(|t| gshank_statement::RootStep::parse(&t).ok())
-        .map(|s| serde_json::json!({ "step": s.step, "project": s.project, "until": s.not_after, "expired": now >= s.not_after }));
+        .map(|s| serde_json::json!({ "step": s.step, "project": s.project, "script": s.script, "until": s.not_after, "expired": now >= s.not_after }));
     if let Some(r) = &root_step {
-        lines.push(format!("root step {} waits for gshank-apply-root run", r["step"]));
+        lines.push(format!(
+            "root step {} ({}'s {}) waits for gshank-apply-root run",
+            r["step"],
+            clean(r["project"].as_str().unwrap_or("")),
+            clean(r["script"].as_str().unwrap_or(""))
+        ));
     }
+    // How the last root steps ended here, from root's own record: the server closes them.
+    let done = crate::rootstep::read_endings(&p.root_steps_done, p.root_requests.then_some(0));
+    // The projects whose root steps this host takes, so the server refuses another's when it is
+    // asked for, not here after it is approved. Null: no list (any project, or no [root]).
+    let root_projects = settings.root.as_ref().and_then(|r| r.projects.clone());
     Ok(Report {
         outcome: Outcome::Status,
         message: lines.join("\n"),
         detail: Some(
-            serde_json::json!({ "host": settings.host, "last_seq": last_seq, "envs": envs, "added_keys": added, "added_error": settings.added_error, "root_step": root_step }),
+            serde_json::json!({ "host": settings.host, "last_seq": last_seq, "envs": envs, "added_keys": added, "added_error": settings.added_error, "root_step": root_step, "root_steps_done": done, "root_projects": root_projects, "takes_root": settings.root.is_some() }),
         ),
     })
 }
@@ -1179,6 +1192,7 @@ mod tests {
             run_dir: dir.join("run"),
             root_requests: true,
             sealing: dir.join("sealing"),
+            root_steps_done: dir.join("root-steps/done.json"),
             seal_here: None,
         }
     }

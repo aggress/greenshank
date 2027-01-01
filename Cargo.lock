@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "gshank"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "anyhow",
  "blake3",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "gshank-core"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "anyhow",
  "libc",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "gshank-parse"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "gshank-core",
  "object",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "gshank-passkey"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "base64",
  "p256",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "gshank-receive"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "base64",
  "blake3",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "gshank-server"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "anyhow",
  "axum",
@@ -598,6 +598,7 @@ dependencies = [
  "http-body",
  "libc",
  "p256",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
@@ -613,11 +614,11 @@ dependencies = [
 
 [[package]]
 name = "gshank-statement"
-version = "0.3.33"
+version = "0.3.39"
 
 [[package]]
 name = "gshank-table"
-version = "0.3.33"
+version = "0.3.39"
 dependencies = [
  "base64",
  "serde",

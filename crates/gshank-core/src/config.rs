@@ -576,6 +576,78 @@ pub fn cache_hash(steps: &[Step], toolchain: Option<&str>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A word of a check step that may name a repo file (docs/cedar-releases.md §2): `path` is
+/// relative, of plain components; `strong` when it looks like a path even if nothing is there
+/// (a `/`, a script's extension, or written `./x`), so adding that file later changes the
+/// fingerprint. A weak word counts only if it names something in the tree.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RunWord {
+    pub path: String,
+    pub strong: bool,
+}
+
+/// The words of each check step's `run` command and env values that may name a repo file
+/// (docs/cedar-releases.md §2), one list per step, so a script's body is part of what defines
+/// passing. Split on whitespace, quotes and shell operators (`; & | < > ( ) \` =`); a leading
+/// `./`, `$PWD/` or `${PWD}/` taken off; `.` and empty components dropped. A word holding any
+/// other shell syntax, a `..`, or starting with `-` or `/` is no repo path. What this can't see
+/// (a script calling another, `make`, a path built at run time) is the diff reader's (§7).
+pub fn run_step_words(steps: &[Step]) -> Vec<Vec<RunWord>> {
+    const EXT: [&str; 12] = [".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".mk"];
+    let mut out = vec![];
+    for s in steps {
+        let mut texts: Vec<&str> = s.env.values().map(String::as_str).collect();
+        if let StepKind::Run(cmd) = &s.kind {
+            texts.push(cmd);
+        }
+        let mut words = std::collections::BTreeSet::new();
+        for t in texts {
+            for w in t.split(|c: char| c.is_ascii_whitespace() || "'\";&|<>()`=".contains(c)) {
+                let (w, dot) = match w.strip_prefix("./") {
+                    Some(r) => (r, true),
+                    None => (w.strip_prefix("${PWD}/").or_else(|| w.strip_prefix("$PWD/")).unwrap_or(w), false),
+                };
+                if w.is_empty() || w.len() > 4096 || w.starts_with('-') || w.starts_with('/') {
+                    continue;
+                }
+                if w.chars().any(|c| c.is_control() || "$*?[]{}~\\!#".contains(c)) {
+                    continue;
+                }
+                let parts: Vec<&str> = w.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+                if parts.is_empty() || parts.contains(&"..") {
+                    continue;
+                }
+                let path = parts.join("/");
+                let strong = dot || parts.len() > 1 || EXT.iter().any(|e| path.ends_with(e));
+                words.insert(RunWord { path, strong });
+            }
+        }
+        out.push(words.into_iter().collect());
+    }
+    out
+}
+
+/// What defines passing, as one sha256 (docs/cedar-releases.md §2): the check steps'
+/// [`steps_hash`] and each path a [`run_step_words`] word reaches in the tree, with what it is
+/// there: `file <sha256>`, `folder <sha256 of its sorted listing>` or `absent`. Framed as `steps_hash` frames
+/// its fields, under a version label, so no two inputs share a hash.
+pub fn check_fingerprint(steps_hash: &str, scripts: &[(String, String)]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut buf = Vec::new();
+    let mut put = |b: &[u8]| {
+        buf.extend_from_slice(&(b.len() as u64).to_be_bytes());
+        buf.extend_from_slice(b);
+    };
+    put(b"gshank check fingerprint 1");
+    put(steps_hash.as_bytes());
+    put(&(scripts.len() as u64).to_be_bytes());
+    for (path, what) in scripts {
+        put(path.as_bytes());
+        put(what.as_bytes());
+    }
+    Sha256::digest(&buf).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A sandboxed check's cache key (design "Wiring"): the steps and the configured
 /// toolchain, marked as sandboxed, so it never equals an unsandboxed run's [`cache_hash`]
 /// and a pass of one never counts for the other.
@@ -824,6 +896,42 @@ mod tests {
 
     fn step(kind: StepKind, args: &[&str], env: &[(&str, &str)], timeout: u64) -> Step {
         Step { kind, args: args.iter().map(|s| s.to_string()).collect(), timeout_s: timeout, env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    #[test]
+    fn run_steps_name_their_scripts_and_the_fingerprint_sees_them() {
+        let steps = vec![
+            step(StepKind::Run("bash ./scripts/check.sh --fast 'tools/lint.py' \"x y\"".into()), &[], &[], 60),
+            step(StepKind::Run("sh -c 'echo $HOME' && scripts/a/../b.sh /etc/x.sh -v.sh FOO=bar.sh run.sh".into()), &[], &[], 60),
+            step(StepKind::Fmt, &[], &[], 60),
+            step(
+                StepKind::Run("scripts/a.sh; x.sh&&(scripts//y.sh)>log; sh<scripts/./z.sh --script=s/w.sh \"$PWD/p/q.sh\" ./check tests/ cd".into()),
+                &[],
+                &[("BASH_ENV", "scripts/pre.sh")],
+                60,
+            ),
+        ];
+        let w = |p: &str, strong: bool| RunWord { path: p.into(), strong };
+        let words = run_step_words(&steps);
+        assert_eq!(words[0], [w("bash", false), w("scripts/check.sh", true), w("tools/lint.py", true), w("x", false), w("y", false)]);
+        assert_eq!(words[1], [w("FOO", false), w("bar.sh", true), w("echo", false), w("run.sh", true), w("sh", false)]);
+        assert!(words[2].is_empty());
+        let names: Vec<&str> = words[3].iter().map(|x| x.path.as_str()).collect();
+        for p in ["scripts/a.sh", "x.sh", "scripts/y.sh", "log", "scripts/z.sh", "s/w.sh", "p/q.sh", "check", "tests", "cd", "scripts/pre.sh"] {
+            assert!(names.contains(&p), "{p} in {names:?}");
+        }
+        assert!(words[3].contains(&w("check", true)) && words[3].contains(&w("tests", false)));
+        let h = steps_hash(&steps);
+        let one = [("scripts/check.sh".to_string(), "a".repeat(64))];
+        let fp = check_fingerprint(&h, &one);
+        assert_eq!(fp.len(), 64);
+        assert_eq!(fp, check_fingerprint(&h, &one));
+        assert_ne!(fp, check_fingerprint(&h, &[("scripts/check.sh".to_string(), "b".repeat(64))]));
+        assert_ne!(fp, check_fingerprint(&h, &[("scripts/check.sh".to_string(), "absent".into())]));
+        assert_ne!(fp, check_fingerprint(&h, &[]));
+        assert_ne!(fp, check_fingerprint(&steps_hash(&steps[..3]), &one));
+        // The framing: a path can't run into its value.
+        assert_ne!(check_fingerprint(&h, &[("ab".into(), "c".into())]), check_fingerprint(&h, &[("a".into(), "bc".into())]));
     }
 
     #[test]

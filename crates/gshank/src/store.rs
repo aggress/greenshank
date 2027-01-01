@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn run_dir_rejects_ids_it_does_not_make() {
-        let (_, s) = store();
+        let (_t, s) = store();
         assert_eq!(s.run_dir("c-20261009-221530-7f3a").unwrap(), s.home.join("runs").join("c-20261009-221530-7f3a"));
         assert!(s.run_dir("c-20261009-221530-7F3A").is_err(), "uppercase hex is not ours");
         assert!(s.run_dir("c-20261009-22153-7f3a").is_err());
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn project_paths_live_under_home() {
-        let (_, s) = store();
+        let (_t, s) = store();
         assert_eq!(s.project_dir("p"), s.home.join("p"));
         assert_eq!(s.worktree_dir("p", "c-20261009-221530-7f3a"), s.home.join("p").join("wt-c-20261009-221530-7f3a"));
         assert_eq!(s.target_dir("p"), s.home.join("p").join("target"));
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn save_and_load_roundtrip_and_missing_run_is_an_error() {
-        let (_, s) = store();
+        let (_t, s) = store();
         let r = mkrec("c-20261009-221530-7f3a", "p", RunState::Done);
         put(&s, &r);
         assert_eq!(s.load("c-20261009-221530-7f3a").unwrap(), r);
@@ -338,13 +338,13 @@ mod tests {
 
     #[test]
     fn save_refuses_an_invalid_id() {
-        let (_, s) = store();
+        let (_t, s) = store();
         assert!(s.save(&mkrec("bad/id", "p", RunState::Done)).is_err());
     }
 
     #[test]
     fn summary_is_none_until_saved_and_roundtrips() {
-        let (_, s) = store();
+        let (_t, s) = store();
         assert_eq!(s.load_summary("c-20261009-221530-7f3a").unwrap(), None);
         let sum = Summary {
             schema: gshank_core::summary::SUMMARY_SCHEMA.into(),
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn step_log_path() {
-        let (_, s) = store();
+        let (_t, s) = store();
         assert_eq!(s.step_log("c-20261009-221530-7f3a", 3).unwrap(), s.home.join("runs").join("c-20261009-221530-7f3a").join("3.log"));
     }
 

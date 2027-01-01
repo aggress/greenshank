@@ -45,12 +45,22 @@ pub fn in_unit_cgroup(cgroup_text: &str, unit_cgroup: &str) -> bool {
 /// and, when the receiver's user calls, only from inside that unit: starting a deploy that
 /// then waits is no way to reach the program's verbs.
 pub fn request(acc: &dyn Accounts, env: &str, folder: Option<&str>, run_dir: &Path) -> Result<u64, Refused> {
+    let r = running(acc, env, run_dir)?;
+    if folder.is_some_and(|f| r.folder != f) {
+        return Err(Refused(format!("root's request for {env} is not for this release")));
+    }
+    Ok(r.seq)
+}
+
+/// Root's request for the env's deploy now running (`<run_dir>/<env>.json`): only while the
+/// env's apply unit runs and, when the receiver's user calls, only from inside that unit.
+pub fn running(acc: &dyn Accounts, env: &str, run_dir: &Path) -> Result<crate::gate::Running, Refused> {
     if !helper::plain_folder(env) {
         return Err(Refused(format!("{env:?} is not a plain env name")));
     }
     let unit = helper::apply_unit(env);
     if helper::run(&["/usr/bin/systemctl", "is-active", "--quiet", "--", &unit], Duration::from_secs(10)).is_err() {
-        return Err(Refused(format!("{unit} isn't running; a module env's deploy verbs run only inside its deploy")));
+        return Err(Refused(format!("{unit} isn't running; a deploy's verbs run only inside it")));
     }
     if called_by_receiver(acc)
         && !in_unit_cgroup(
@@ -58,7 +68,7 @@ pub fn request(acc: &dyn Accounts, env: &str, folder: Option<&str>, run_dir: &Pa
             helper::run(&["/usr/bin/systemctl", "show", "-p", "ControlGroup", "--value", "--", &unit], Duration::from_secs(10))?.trim(),
         )
     {
-        return Err(Refused(format!("called from outside {unit}; a module env's deploy verbs run only inside its deploy")));
+        return Err(Refused(format!("called from outside {unit}; a deploy's verbs run only inside it")));
     }
     let req = run_dir.join(format!("{env}.json"));
     let md = std::fs::symlink_metadata(&req).map_err(|e| Refused(format!("{}: {e}", req.display())))?;
@@ -68,10 +78,11 @@ pub fn request(acc: &dyn Accounts, env: &str, folder: Option<&str>, run_dir: &Pa
     let v: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&req).map_err(|e| Refused(format!("{}: {e}", req.display())))?).map_err(|e| Refused(format!("{}: {e}", req.display())))?;
     let seq = v["seq"].as_u64().ok_or_else(|| Refused(format!("{} has no seq", req.display())))?;
-    if v["env"].as_str() != Some(env) || folder.is_some_and(|f| v["folder"].as_str() != Some(f)) {
-        return Err(Refused(format!("root's request for {env} is not for this release")));
+    let folder = v["folder"].as_str().ok_or_else(|| Refused(format!("{} has no folder", req.display())))?;
+    if v["env"].as_str() != Some(env) {
+        return Err(Refused(format!("root's request for {env} is not for this env")));
     }
-    Ok(seq)
+    Ok(crate::gate::Running { seq, folder: folder.to_string() })
 }
 
 /// Root's folder for one module deploy's check: `<run_dir>/module-<env>-<seq>`.

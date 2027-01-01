@@ -92,6 +92,7 @@ fn dirs(root: &Path) -> Dirs {
         toolchain,
         artifacts: root.join("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: BTreeMap::new(),
@@ -191,7 +192,7 @@ fn rustc_named_by_the_repo_cannot_replace_the_servers() {
 // --- .cargo/config: target.<triple>.runner -----------------------------------
 
 #[test]
-fn runner_named_by_the_repo_runs_only_in_the_test_step() {
+fn runner_named_by_the_repo_never_runs() {
     // If this got through: an attacker program runs every test binary the server runs.
     let t = tempfile::tempdir().unwrap();
     let marker = t.path().join("runner-ran");
@@ -204,7 +205,9 @@ fn runner_named_by_the_repo_runs_only_in_the_test_step() {
     let (at, say) = at_build(|| !marker.exists());
     drive(&d, 1, &r, &c, say).expect("build must succeed");
     assert!(*at.lock().unwrap(), "the runner ran during the network-on steps");
-    assert!(marker.exists(), "sanity: the no-network test step does run the runner");
+    // The test step runs test binaries as themselves, so a runner (`true`, say)
+    // can't stand in for them either.
+    assert!(!marker.exists(), "the test step ran the repo's runner");
 }
 
 // --- ssh:// git dependency, [net] git-fetch-with-cli --------------------------
@@ -351,7 +354,7 @@ fn extensionless_cargo_config_is_read_but_harmless() {
     drive(&d, 1, &r, &c, say).expect("build must succeed");
     assert!(*at.lock().unwrap(), "the extensionless config's runner ran during the network-on steps");
     assert!(!wm.exists(), "the extensionless config's rustc-wrapper ran");
-    assert!(rm.exists(), "sanity: the test step runs the runner");
+    assert!(!rm.exists(), "the test step ran the extensionless config's runner");
 }
 
 // --- build.rs (path dependency) ----------------------------------------------------

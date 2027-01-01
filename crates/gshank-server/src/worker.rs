@@ -50,7 +50,7 @@ impl Workers {
             let adb = db.clone();
             std::thread::Builder::new().name("gshank-audit".into()).spawn(move || audit_loop(adb, ahost, every)).expect("a thread spawn fails only on resource exhaustion");
         }
-        let (d2, wt) = (db.clone(), transport.clone());
+        let (d2, wt, rt) = (db.clone(), transport.clone(), transport.clone());
         std::thread::Builder::new()
             .name("gshank-deploys".into())
             .spawn(move || deploy_loop(drx, d2, transport, artifacts))
@@ -69,6 +69,21 @@ impl Workers {
                         Err(_) => eprintln!("gshank-server: watch pass panicked"),
                     }
                     std::thread::sleep(std::time::Duration::from_secs(15));
+                }
+            })
+            .expect("a thread spawn fails only on resource exhaustion");
+        // The root-step watcher: once a minute, apart from the deploy watcher.
+        let rdb = db.clone();
+        std::thread::Builder::new()
+            .name("gshank-root-steps".into())
+            .spawn(move || {
+                loop {
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| watch_root_steps(&rdb, rt.as_ref(), now_ms()))) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => eprintln!("gshank-server: root-step pass: {e:#}"),
+                        Err(_) => eprintln!("gshank-server: root-step pass panicked"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(60));
                 }
             })
             .expect("a thread spawn fails only on resource exhaustion");
@@ -628,6 +643,9 @@ fn record_build(c: &Connection, id: i64, res: anyhow::Result<(crate::build::Buil
             if let Err(e) = db::set_build_hashes(c, id, b.sha256.as_deref(), &b.files) {
                 return db::finish_build(c, id, false, None, None, &format!("built, but its files' hashes could not be recorded: {e:#}"), now_ms());
             }
+            if let Err(e) = db::set_build_checks(c, id, b.check_fp.as_deref(), b.checks.as_deref()) {
+                return db::finish_build(c, id, false, None, None, &format!("built, but what defines passing could not be recorded: {e:#}"), now_ms());
+            }
             // The release's [deploy] section, so the approval page can show its flags.
             match db::set_build_release_flags(c, id, b.migrations.as_deref(), &b.notes) {
                 Ok(()) => db::finish_build(c, id, true, Some(&b.artifact), glibc.as_deref(), &log, now_ms()),
@@ -640,7 +658,7 @@ fn record_build(c: &Connection, id: i64, res: anyhow::Result<(crate::build::Buil
 
 /// `None`: the build was cancelled before it could start.
 fn build_one(db: &Mutex<Connection>, host: Option<&dyn BuildHost>, id: i64) -> anyhow::Result<Option<(crate::build::Built, String)>> {
-    let (b, repo, test, host) = {
+    let (b, repo, test, host, bases) = {
         let c = lock(db);
         let b = db::builds(&c, Some(id), 1)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no build {id}"))?;
         if b.state != "queued" {
@@ -653,11 +671,16 @@ fn build_one(db: &Mutex<Connection>, host: Option<&dyn BuildHost>, id: i64) -> a
         }
         // How this project's tests run (owner-set per project, with defaults).
         let test = crate::build::TestSettings::new(p.test_minutes, p.test_jobs, p.test_tz);
-        (b, p.repo, test, host)
+        // Root's line, when this server checks them: with what each env last deployed.
+        let bases = match host.line_key() {
+            Some(_) => Some(line_bases(&c, &b.project)?),
+            None => None,
+        };
+        (b, p.repo, test, host, bases)
     };
     let mut log: Vec<String> = vec![];
     let (mut lines, mut bytes) = (0usize, 0usize);
-    let built = host.build(id, &b.project, &repo, &b.commit, &b.release, &test, &mut |l| {
+    let built = host.build(id, &b.project, &repo, &b.commit, &b.release, &test, bases.as_deref(), &mut |l| {
         // Saved as it comes, so `gshank build --follow` and the build page show it live, up to
         // a cap so a flood of lines can't keep the database busy; the finish saves them all.
         // Each line with the time it came, and to the journal, where the monitoring can see a build stall.
@@ -673,7 +696,66 @@ fn build_one(db: &Mutex<Connection>, host: Option<&dyn BuildHost>, id: i64) -> a
     });
     // A failure keeps the log so far, so what was followed live doesn't vanish at the end.
     let built = built.map_err(|e| if log.is_empty() { e } else { anyhow::anyhow!("{}\n{e:#}", log.join("\n")) })?;
+    if built.line.is_some() || built.line_sig.is_some() {
+        let check = check_line(host.line_key(), &b, &built, bases.as_deref().unwrap_or_default());
+        db::set_build_line(&lock(db), id, built.line.as_deref(), built.line_sig.as_deref(), Some(&check))
+            .map_err(|e| anyhow::anyhow!("{}\nbuilt, but its build line could not be recorded: {e:#}", log.join("\n")))?;
+    }
     Ok(Some((built, log.join("\n"))))
+}
+
+/// Each env of `project` and what was last deployed there (its newest deploy the target
+/// accepted) with the build of it, in name order, as many as a line holds
+/// (docs/cedar-signer-receiver.md §1b). An env whose name a line can't hold is left out; one
+/// whose last deploy has a commit a line can't hold, or no build of this project, goes with no L.
+pub fn line_bases(c: &Connection, project: &str) -> anyhow::Result<Vec<crate::line::Base>> {
+    let mut out: Vec<crate::line::Base> = Vec::new();
+    for e in db::envs(c)?.into_iter().filter(|e| e.project == project && crate::line::env_ok(&e.name)) {
+        let last = db::deployed_deployment(c, &e.name)?;
+        // The deploy's build must be this project's: an env name once used by another
+        // project must not lend this one its L.
+        let ours = |d: &db::Deployment| -> anyhow::Result<bool> {
+            Ok(match d.build.filter(|n| *n >= 1) {
+                Some(n) => db::builds(c, Some(n), 1)?.first().is_some_and(|b| b.project == project),
+                None => false,
+            })
+        };
+        let (commit, build) = match last {
+            Some(d) if d.commit.len() == 40 && d.commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) && ours(&d)? => (Some(d.commit), d.build),
+            _ => (None, None),
+        };
+        out.push(crate::line::Base { env: e.name, last: commit, last_build: build });
+    }
+    out.sort_by(|a, b| a.env.cmp(&b.env));
+    out.truncate(gshank_statement::MAX_LINE_ENVS);
+    Ok(out)
+}
+
+/// This server's check of root's line for build `b`: signed by the key in server.toml, and
+/// about this build (project, number, commit, release and the artifact received) and the
+/// envs and commits it was asked with. `verified (key <id>)`, or `not verified: <why>`.
+pub fn check_line(key: Option<&[u8]>, b: &db::Build, built: &crate::build::Built, bases: &[crate::line::Base]) -> String {
+    let why = (|| -> Result<String, String> {
+        let (Some(text), Some(sig)) = (&built.line, &built.line_sig) else { return Err("the build host sent a line without its signature, or a signature alone".into()) };
+        let Some(key) = key else { return Err("server.toml sets no [build_host] line_key".into()) };
+        crate::line::verify(key, text, sig).map_err(|e| format!("{e:#}"))?;
+        let l = gshank_statement::BuildLine::parse(text).map_err(|e| format!("the line doesn't parse: {e}"))?;
+        let id = crate::line::key_id(key);
+        if l.key != id {
+            return Err(format!("the line names key {}, not {id}", l.key));
+        }
+        if l.project != b.project || l.build != b.id as u64 || l.commit != b.commit || l.release != b.release || l.artifact != built.artifact {
+            return Err("the line is for another build (project, number, commit, release or artifact)".into());
+        }
+        if l.bases.len() != bases.len() || l.bases.iter().zip(bases).any(|(l, a)| l.env != a.env || l.base != a.last || l.base_build != a.last_build.map(|n| n as u64)) {
+            return Err("the line's envs, commits and builds aren't the ones asked for".into());
+        }
+        Ok(id)
+    })();
+    match why {
+        Ok(id) => format!("verified (key {id})"),
+        Err(e) => format!("not verified: {e}"),
+    }
 }
 
 /// `HH:MM:SS` in UTC, the time a build log line came.
@@ -790,6 +872,87 @@ pub fn watch_hosts(db: &Mutex<Connection>, t: &dyn Transport, now_ms: u64, only:
         }
     }
     Ok(finished)
+}
+
+/// When each host last answered `status` with its record of how root steps ended
+/// (`detail.root_steps_done`, a list on receivers from v0.3.36): such a host closes its steps
+/// itself, so the step's page needn't offer "I've run it". In memory: after a restart, the button
+/// shows until the next pass (a minute), never the other way round.
+static ENDINGS_SEEN: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// How long a host's last report of its endings counts (auth, 30 Dec: the button after 3 minutes
+/// without one).
+pub const ENDINGS_FRESH_MS: u64 = 3 * 60 * 1000;
+
+/// Record that `host` reported its endings at `now_ms`.
+pub fn note_endings_seen(host: &str, now_ms: u64) {
+    ENDINGS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string(), now_ms);
+}
+
+/// Whether `host` reported its endings in the last [`ENDINGS_FRESH_MS`].
+pub fn reports_endings(host: &str, now_ms: u64) -> bool {
+    ENDINGS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(host).is_some_and(|t| now_ms.saturating_sub(*t) < ENDINGS_FRESH_MS)
+}
+
+/// One pass of the root-step watcher: ask each host that has a step which may have
+/// ended there for `status`, and close each step its host reports as ran, failed or declined.
+/// Its own thread, once a minute, so a host that hangs never delays the deployment watcher.
+/// A failed call or DB write is logged and skipped. Returns how many steps it closed.
+pub fn watch_root_steps(db: &Mutex<Connection>, t: &dyn Transport, now_ms: u64) -> anyhow::Result<usize> {
+    // Steps that can no longer be approved (their window, or their deployment ended) close here
+    // too, so none reads as waiting or counts in the approval alert.
+    if let Err(e) = db::expire_root_steps(&lock(db), now_ms, crate::api::root_step_expiry_ms()) {
+        eprintln!("gshank-server: root steps: closing those that can't run: {e:#}");
+    }
+    let all = db::root_steps(&lock(db), None, 200)?;
+    // Hosts with a step still waiting for approval or being sent are asked too, so whether they
+    // report their endings is known when the step's page first shows it as sent.
+    let coming: Vec<String> = all.iter().filter(|r| matches!(r.state.as_str(), "waiting_approval" | "sending")).map(|r| r.host.clone()).collect();
+    let steps: Vec<(i64, String)> = all.into_iter().filter(|r| r.may_end_on_host(now_ms)).map(|r| (r.id, r.host)).collect();
+    let mut hosts: Vec<&str> = steps.iter().map(|(_, h)| h.as_str()).chain(coming.iter().map(String::as_str)).collect();
+    hosts.sort();
+    hosts.dedup();
+    let mut closed = 0;
+    for host in hosts {
+        let reply = match t.call(host, "status", &mut std::io::empty()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("gshank-server: root steps: {host}'s status: {e:#}");
+                continue;
+            }
+        };
+        if reply["detail"]["root_steps_done"].is_array() {
+            note_endings_seen(host, now_ms);
+        }
+        let c = lock(db);
+        for (id, _) in steps.iter().filter(|(_, h)| h == host) {
+            let Some((ending, at)) = host_ending(&reply, *id) else { continue };
+            let (exit, summary, copied) = host_ending_detail(&reply, *id);
+            match db::host_ended_root_step_with(&c, *id, host, ending, at.saturating_mul(1000), now_ms, exit, summary, copied) {
+                Ok(true) => closed += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!("gshank-server: root step {id}: {e:#}"),
+            }
+        }
+    }
+    Ok(closed)
+}
+
+/// How the host's status says root step `id` ended, if it does: `ran`, `failed` or `declined`,
+/// with the host's time (`detail.root_steps_done`). `shown` (still at its question, or the
+/// session was lost) doesn't close it.
+fn host_ending(reply: &serde_json::Value, id: i64) -> Option<(&'static str, u64)> {
+    let list = reply["detail"]["root_steps_done"].as_array()?;
+    let e = list.iter().find(|e| e["step"].as_i64() == Some(id))?;
+    let word = ["ran", "failed", "declined"].into_iter().find(|w| e["outcome"].as_str() == Some(*w))?;
+    Some((word, e["at"].as_u64()?))
+}
+
+/// The script's exit and last `SUMMARY` line for root step `id`, as the host passed them;
+/// cleaned and checked by [`db::ending_note`].
+fn host_ending_detail(reply: &serde_json::Value, id: i64) -> (Option<&str>, Option<&str>, Option<bool>) {
+    let Some(e) = reply["detail"]["root_steps_done"].as_array().and_then(|l| l.iter().find(|e| e["step"].as_i64() == Some(id))) else { return (None, None, None) };
+    (e["exit"].as_str(), e["summary"].as_str(), e["copied"].as_bool())
 }
 
 /// While a deploy is still running, show how far the machine has got. A root change held
@@ -1085,6 +1248,10 @@ mod tests {
             fetch: vec![],
             sha256: None,
             files: vec![],
+            check_fp: None,
+            checks: None,
+            line: None,
+            line_sig: None,
         };
         record_build(&c, id, Ok((built, "ok".into()))).unwrap();
         let (ok, message): (Option<i64>, String) = c.query_row("SELECT ok, message FROM builds WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1109,6 +1276,10 @@ mod tests {
             fetch: vec![],
             sha256: None,
             files: vec![],
+            check_fp: None,
+            checks: None,
+            line: None,
+            line_sig: None,
         };
         record_build(&c, id, Ok((built, "ok".into()))).unwrap();
         let (ok, message): (Option<i64>, String) = c.query_row("SELECT ok, message FROM builds WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1294,6 +1465,107 @@ mod tests {
         };
         record_delivered(&c, id, &delivered, 1_000_000).unwrap();
         (d, Mutex::new(c), id)
+    }
+
+    #[test]
+    fn a_host_s_report_of_a_root_step_is_read_only_for_its_own_step_and_known_words() {
+        let r = serde_json::json!({"detail": {"root_steps_done": [
+            {"step": 60, "outcome": "shown", "at": 5}, {"step": 59, "outcome": "ran", "at": 7}, {"step": 58, "outcome": "approved", "at": 8}
+        ]}});
+        assert_eq!(host_ending(&r, 59), Some(("ran", 7)));
+        assert_eq!(host_ending(&r, 60), None, "shown is not an ending");
+        assert_eq!(host_ending(&r, 58), None, "an unknown word");
+        assert_eq!(host_ending(&r, 57), None);
+        assert_eq!(host_ending(&serde_json::json!({"detail": {}}), 59), None, "an older host");
+        let with = serde_json::json!({"detail": {"root_steps_done": [{"step": 61, "outcome": "ran", "at": 9, "exit": "exit 0", "summary": "SUMMARY: OK"}]}});
+        assert_eq!(host_ending_detail(&with, 61), (Some("exit 0"), Some("SUMMARY: OK"), None));
+        assert_eq!(host_ending_detail(&r, 59), (None, None, None), "an older host passes neither");
+        let bare = serde_json::json!({"detail": {"root_steps_done": [{"step": 62, "outcome": "ran", "at": 9, "exit": "exit 0", "copied": false}]}});
+        assert_eq!(host_ending_detail(&bare, 62), (Some("exit 0"), None, Some(false)));
+    }
+
+    /// A host per name: its status reply, or a failed call.
+    struct Hosts(std::collections::HashMap<&'static str, Option<serde_json::Value>>, Mutex<Vec<String>>);
+    impl Transport for Hosts {
+        fn call(&self, host: &str, command: &str, _: &mut dyn std::io::Read) -> anyhow::Result<serde_json::Value> {
+            assert_eq!(command, "status");
+            self.1.lock().unwrap().push(host.to_string());
+            self.0.get(host).cloned().flatten().ok_or_else(|| anyhow::anyhow!("{host} did not answer"))
+        }
+    }
+
+    // If this failed, a step that ran would read "waiting" until someone pressed
+    // "I've run it", or a host that can't answer would stop the others' steps closing.
+    #[test]
+    fn the_root_step_watcher_closes_steps_from_each_host_s_own_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let c = db::open(&d.path().join("g.db")).unwrap();
+        db::add_project(&c, "p", "git@x:p.git", 1, "alice").unwrap();
+        let now = gshank_core::time::now_ms();
+        let sent = |host: &str| {
+            let (id, _) = db::new_root_step(&c, "p", host, &"a".repeat(40), "s.sh", "", "agent", now, |id| {
+                gshank_statement::RootStep {
+                    step: id as u64,
+                    project: "p".into(),
+                    host: host.into(),
+                    commit: "a".repeat(40),
+                    script: "s.sh".into(),
+                    args: vec![],
+                    not_before: now / 1000,
+                    not_after: now / 1000 + 86_400,
+                    nonce: "0".repeat(32),
+                }
+                .to_text()
+            })
+            .unwrap()
+            .unwrap();
+            assert!(db::approve_root_step(&c, id, "{}", "alice", now).unwrap());
+            db::finish_root_step(&c, id, "root_step_waiting", "", now).unwrap();
+            id
+        };
+        let (a, b, x) = (sent("h1"), sent("h2"), sent("h3"));
+        let at = now / 1000 + 5;
+        let says = |id: i64| serde_json::json!({"detail": {"root_steps_done": [{"step": id, "outcome": "ran", "at": at}]}});
+        // h3 claims h1's step: it isn't h3's to close.
+        let t = Hosts([("h1", Some(says(a))), ("h2", None), ("h3", Some(says(a)))].into(), Mutex::new(vec![]));
+        let c = Mutex::new(c);
+        assert_eq!(watch_root_steps(&c, &t, now + 60_000).unwrap(), 1);
+        let st = |id| db::root_steps(&c.lock().unwrap(), Some(id), 1).unwrap().remove(0);
+        assert_eq!((st(a).status.as_str(), st(a).done_by.as_deref()), ("run", Some("host:h1")));
+        assert_eq!((st(b).status.as_str(), st(x).status.as_str()), ("waiting_on_host", "waiting_on_host"));
+        assert_eq!(*t.1.lock().unwrap(), ["h1", "h2", "h3"], "each host once, past a failed one");
+        // h1 and h3 answered with their endings, so their steps close themselves; h2 didn't
+        // answer. A report counts for three minutes.
+        let then = now + 60_000;
+        assert!(reports_endings("h1", then) && reports_endings("h3", then) && !reports_endings("h2", then));
+        assert!(!reports_endings("h1", then + ENDINGS_FRESH_MS), "stale after three minutes");
+        // A host whose only step still waits for approval is asked too.
+        let (h4, _) = db::new_root_step(&c.lock().unwrap(), "p", "h4", &"a".repeat(40), "s.sh", "", "agent", now, |id| {
+            gshank_statement::RootStep {
+                step: id as u64,
+                project: "p".into(),
+                host: "h4".into(),
+                commit: "a".repeat(40),
+                script: "s.sh".into(),
+                args: vec![],
+                not_before: now / 1000,
+                not_after: now / 1000 + 86_400,
+                nonce: "1".repeat(32),
+            }
+            .to_text()
+        })
+        .unwrap()
+        .unwrap();
+        let _ = h4;
+        let t4 = Hosts([("h4", Some(serde_json::json!({"detail": {"root_steps_done": []}})))].into(), Mutex::new(vec![]));
+        assert_eq!(watch_root_steps(&c, &t4, then).unwrap(), 0);
+        assert!(reports_endings("h4", then), "asked before its step was approved");
+        // Closed steps aren't asked about again; a host whose step's window ended over two hours
+        // ago isn't asked at all.
+        t.1.lock().unwrap().clear();
+        let late = now + 86_400_000 + db::ENDING_GRACE_MS + 1000;
+        assert_eq!(watch_root_steps(&c, &t, late).unwrap(), 0);
+        assert!(t.1.lock().unwrap().is_empty());
     }
 
     fn row(c: &Mutex<Connection>, id: i64) -> db::Deployment {

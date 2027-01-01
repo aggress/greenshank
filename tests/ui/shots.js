@@ -49,13 +49,13 @@ const misaligned = [];
 
 async function main() {
   fs.mkdirSync(OUT, { recursive: true });
-  for (const world of ['look', 'lookroot']) {
+  for (const world of ['look', 'lookroot', ...['lookwait', 'lookdone', 'lookonhost'].filter((n) => CFG.worlds[n])]) {
     const w = CFG.worlds[world];
     const b = ENGINE === 'chromium'
       ? await pw.chromium.launch({ args: [`--host-resolver-rules=MAP ${NAME} 127.0.0.1:${w.tls}`, `--ignore-certificate-errors-spki-list=${CFG.spki}`] })
       : await pw[ENGINE].launch({ proxy: { server: `http://127.0.0.1:${w.proxy}` } });
     try {
-      const paths = world === 'look' ? ['/', '/deploys', '/builds', '/builds?project=notes-archive-indexer', '/b/2', '/b/3', `/d/${w.wait}`, ...(w.root ? [`/r/${w.root}`] : []), '/passkeys', '/locks', '/nothing-here'] : [`/d/${w.wait}`];
+      const paths = world === 'look' ? ['/', '/deploys', '/builds', '/builds?project=notes-archive-indexer', '/b/2', '/b/3', `/d/${w.wait}`, ...(w.root ? [`/r/${w.root}`] : []), '/passkeys', '/locks', '/nothing-here'] : world === 'lookonhost' ? ['/', `/r/${w.root}`] : world === 'lookwait' || world === 'lookdone' ? [`/r/${w.root}`] : [`/d/${w.wait}`];
       for (const vp of VIEWPORTS) {
         for (const scheme of ['light', 'dark']) {
           const ctx = await b.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: scheme, ignoreHTTPSErrors: ENGINE !== 'chromium' });
@@ -74,6 +74,12 @@ async function main() {
             if (vp.name === 'phone' && (path.startsWith('/d/') || path.startsWith('/r/'))) {
               await page.evaluate(() => window.scrollTo(0, 500));
               await page.screenshot({ path: `${OUT}/${name}-scrolled.png`, caret: 'initial' });
+            }
+            // The overview's card of a step waiting on its host, as seen on a phone: its run line and short code.
+            if (vp.name === 'phone' && world === 'lookonhost' && path === '/') {
+              const card = page.locator('.needs-item', { has: page.locator('code.short-code') });
+              await card.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: `${OUT}/${name}-code.png`, caret: 'initial' });
             }
             if (LOOK) {
               const got = await page.evaluate(() => `${document.documentElement.dataset.look}/${document.documentElement.dataset.theme}`);
@@ -121,7 +127,7 @@ async function main() {
         if (!fonts.loaded.some((f) => f.includes('Instrument Sans'))) throw new Error(`Instrument Sans didn't load: ${fonts.loaded}`);
         if (!fonts.body.startsWith('"Instrument Sans"')) throw new Error(`the body's font is ${fonts.body}`);
         console.log(`  fonts loaded: ${fonts.loaded.join(', ')}; body: ${fonts.body}`);
-        // The app switcher, open, in light and dark, filled by the kit's house-shell.js:
+        // The app switcher, open, in light and dark, filled by the kit's shell script:
         // every app in ui_world's list, Greenshank with its bird and marked current.
         const menu = await page.evaluate(() => [...document.querySelectorAll('[data-house-switcher-menu] a')].map((a) =>
           `${a.dataset.app}${a.querySelector('.house-mini-icon') ? '*' : ''}${a.getAttribute('aria-current') ? '!' : ''}`).join(' '));

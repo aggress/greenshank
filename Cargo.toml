@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/gshank-core", "crates/gshank-parse", "crates/gshank", "crates/gshank-statement", "crates/gshank-passkey", "crates/gshank-receive", "crates/gshank-server", "crates/gshank-table"]
+# gshank-policy is its own workspace with its own lockfile: cedar-policy never reaches this one.
+exclude = ["crates/gshank-policy"]
 
 [workspace.package]
-version = "0.3.33"
+version = "0.3.39"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"

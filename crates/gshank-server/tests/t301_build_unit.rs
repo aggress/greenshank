@@ -40,38 +40,36 @@ fn the_build_unit_drops_only_restrictsuidsgid() {
     // programs and the owner's policy (docs/build-disk.md §3.1).
     let lines: Vec<&str> = build.lines().collect();
     let clean = lines.iter().position(|l| l.starts_with("ExecStopPost=-/bin/sh -c '/usr/bin/find ")).expect("the cleanup line");
-    let result = lines.iter().position(|l| l.contains("/services/greenshank/results/%i")).expect("the result line");
+    let result = lines.iter().position(|l| *l == "ExecStopPost=+/services/greenshank/bin/gshank-server seal stop build %i").expect("the result line");
     assert!(clean < result, "the cleanup must run before the result is written");
     assert!(lines.contains(&"TimeoutStopSec=5min"));
     for line in [
         "TemporaryFileSystem=/services/greenshank:ro",
         "BindReadOnlyPaths=/services/greenshank/bin /services/greenshank/deny.toml -/services/greenshank/advisories",
-        "BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/results",
+        "BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/results /services/greenshank/disk/sealed",
         "StartLimitIntervalSec=0",
         "RequiresMountsFor=/services/greenshank/disk",
     ] {
         assert!(lines.contains(&line), "the build unit lacks {line}");
     }
     assert!(!lines.iter().any(|l| l.starts_with("ReadWritePaths=") || l.starts_with("InaccessiblePaths=/services")), "an old path list is back");
-    // Both templates append the verdict, never overwrite it: the server counts lines (§3.2).
+    // In both templates root's seal comes first and last: `seal start` the first ExecStartPre (no
+    // "-"), and `seal stop`, which appends the verdict line, the last stop-post (no "-"). The
+    // server counts lines (docs/build-disk.md §3.2). No stop-post opens job/ to the job's group
+    // any more: root gives job/ back to gshank.
     for name in ["gshank-build@.service", "gshank-fetch@.service"] {
         let u = unit(name);
-        let r = u.lines().find(|l| l.contains("/services/greenshank/results/%i")).unwrap();
-        assert!(r.contains(">> /services/greenshank/results/%i ") && r.contains("umask 027;"), "{name}: {r}");
+        let who = if name.contains("build") { "build" } else { "fetch" };
         assert!(u.lines().any(|l| l == "ExecStart=/services/greenshank/bin/gshank-server job /services/greenshank/disk/builds/%i/job"), "{name}");
-        // A private /dev/shm and no IPC left behind; and the job's own folders in job/ opened to
-        // gshank (for prune) before the verdict, which stays the last stop-post.
         let lines: Vec<&str> = u.lines().collect();
         for line in ["TemporaryFileSystem=/dev/shm:mode=1777", "RemoveIPC=yes", "PrivateDevices=yes"] {
             assert!(lines.contains(&line), "{name} lacks {line}");
         }
-        let user = if name.contains("build") { "gshank-build" } else { "gshank-fetch" };
-        let open =
-            format!("ExecStopPost=-/bin/sh -c '/usr/bin/find /services/greenshank/disk/builds/%i/job -xdev -type d -user {user} -exec /usr/bin/chmod u+rwx,g+rwx,a-t {{}} \";\"'");
-        let at = lines.iter().position(|l| *l == open).unwrap_or_else(|| panic!("{name} lacks {open}"));
-        let posts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("ExecStopPost=")).map(|(i, _)| i).collect();
-        let last = *posts.last().unwrap();
-        assert!(at < last && lines[last].contains("/services/greenshank/results/%i"), "{name}: the verdict must be the last stop-post");
+        let pres: Vec<&&str> = lines.iter().filter(|l| l.starts_with("ExecStartPre=")).collect();
+        assert_eq!(pres.first().map(|l| **l), Some(format!("ExecStartPre=+/services/greenshank/bin/gshank-server seal start {who} %i").as_str()), "{name}");
+        let posts: Vec<&&str> = lines.iter().filter(|l| l.starts_with("ExecStopPost=")).collect();
+        assert_eq!(posts.last().map(|l| **l), Some(format!("ExecStopPost=+/services/greenshank/bin/gshank-server seal stop {who} %i").as_str()), "{name}");
+        assert!(!lines.iter().any(|l| !l.starts_with('#') && (l.contains("EXIT_STATUS") || l.contains("builds/%i/job -xdev"))), "{name}: an old stop-post is back");
     }
     let fetch = unit("gshank-fetch@.service");
     for line in [
@@ -79,7 +77,7 @@ fn the_build_unit_drops_only_restrictsuidsgid() {
         "ProtectProc=invisible",
         "StartLimitIntervalSec=0",
         "TemporaryFileSystem=/services/greenshank:ro",
-        "BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/disk/cargo /services/greenshank/disk/mirrors /services/greenshank/results",
+        "BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/disk/cargo /services/greenshank/disk/mirrors /services/greenshank/results /services/greenshank/disk/sealed",
     ] {
         assert!(fetch.lines().any(|l| l == line), "the fetch unit lacks {line}");
     }

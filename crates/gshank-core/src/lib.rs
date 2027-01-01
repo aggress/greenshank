@@ -15,7 +15,7 @@ pub mod tags;
 pub mod text;
 pub mod time;
 
-pub use config::{Config, Deploy, FetchEntry, FetchRecord, FileHash, Release, RootSpec, Step, StepKind, cache_hash, steps_hash};
+pub use config::{Config, Deploy, FetchEntry, FetchRecord, FileHash, Release, RootSpec, RunWord, Step, StepKind, cache_hash, check_fingerprint, run_step_words, steps_hash};
 pub use exit::ExitCode;
 pub use record::{RunRecord, RunState, Snapshot, StepRecord};
 pub use summary::{Diagnostic, FailedStep, FailedTest, FailureClass, LogTail, Summary, Tests, Verdict};

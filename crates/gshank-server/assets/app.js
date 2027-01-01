@@ -42,10 +42,25 @@
     }, ms);
   }
 
-  // ---------- The house shell (house-shell.js, the house UI kit) ----------
-  // The light/dark switch and the menu of the house's services behind the chevron. The kit's
-  // house-theme.js has already put the saved theme on <html> before the page painted.
-  if (window.HouseUI) { window.HouseUI.initThemeToggle(); window.HouseUI.initSwitcher(); }
+  // ---------- Lists stay current ----------
+  // The Overview, Deploys and Builds lists are read once, when the page loads. On a phone the
+  // browser keeps a tab, or a page from the back button, and shows it again later as it was:
+  // an approver came back to an Overview with a deploy and a root step long since done. So a
+  // list hidden for a minute or more reloads when it is shown again, and a page brought back
+  // from the browser's cache reloads at once. Pages with a passkey ceremony are not lists.
+  if (/^\/(deploys|builds)?$/.test(location.pathname)) {
+    var hiddenAt = document.hidden ? Date.now() : 0; // opened in a background tab
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt >= 60000) location.reload();
+    });
+    window.addEventListener("pageshow", function (e) { if (e.persisted) location.reload(); });
+  }
+
+  // ---------- A theme kit's shell ----------
+  // A kit that wires its own light/dark switch and services menu defines themeReady; without
+  // one, the plain look's plain.js has already wired the switch.
+  if (window.themeReady) window.themeReady();
 
   // ---------- Local times ----------
   var days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -65,12 +80,16 @@
   function copyable(code) {
     if (code.parentNode && code.parentNode.classList.contains("cmd")) return;
     var wrap = document.createElement("div"); wrap.className = "cmd";
+    // A short command (a run line, a short code) keeps its button beside it even on a phone; only a
+    // long one puts the button under it there, so it keeps the width.
+    if (code.textContent.trim().length > 40) wrap.classList.add("long");
     code.parentNode.insertBefore(wrap, code); wrap.appendChild(code);
     var b = document.createElement("button"); b.type = "button"; b.className = "house-btn copy";
     b.textContent = "Copy";
     // Its name is "Copy"; the command it copies is its description.
     if (!code.id) code.id = "cmd-" + (++copyable.n);
-    b.setAttribute("aria-describedby", code.id);
+    // A code with a label of its own (a short code beside the run line) is described by both.
+    b.setAttribute("aria-describedby", (code.dataset.label ? code.dataset.label + " " : "") + code.id);
     var said = document.createElement("span"); said.className = "sr"; said.setAttribute("aria-live", "polite");
     wrap.appendChild(b); wrap.appendChild(said);
     var timer, last = "";
@@ -124,9 +143,15 @@
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      // The sign-in proxy answers an expired sign-in with a redirect to another site: say so
+      // instead of following it.
+      redirect: "manual"
     }).then(function (r) {
+      if (r.type === "opaqueredirect") { var x = new Error("your sign-in has expired, so nothing was sent: reload the page, sign in, and try again"); x.server = true; throw x; }
       return r.json().catch(function () { return {}; }).then(function (j) {
+        // A 502 or 504 with Greenshank's own words keeps them; one from the proxy has none.
+        if ((r.status === 502 || r.status === 504) && !j.error) { var g = new Error("Greenshank didn't answer in time: reload the page to see whether it went through"); g.server = true; throw g; }
         if (!r.ok) { var e = new Error(j.error || ("the server said " + r.status)); e.server = true; throw e; }
         return j;
       });
@@ -222,6 +247,16 @@
       })();
     }
 
+    // data-watch (a waiting mesh table on /mesh): once it expires, is cancelled or is decided
+    // elsewhere, reload, so its card and button go; never while a touch is under way.
+    if (act.dataset.watch) (function watch() {
+      fetch(act.dataset.stateUrl, { credentials: "same-origin" }).then(function (r) { return r.json(); }).then(function (s) {
+        // Finished during a touch: look again later, so a touch given up leaves no dead card.
+        if (s.state === "finished") { if (busy) later(watch, 15000); else location.reload(); return; }
+        later(watch, 15000);
+      }).catch(function () { later(watch, 30000); });
+    })();
+
     if (approveBtn) approveBtn.addEventListener("click", function () {
       if (!canApprove()) return;
       busy = true;
@@ -238,7 +273,8 @@
         })
         .catch(function (e) {
           // Lost reply, or it was approved meanwhile: the page itself says what's true now.
-          if ((e && e.network) || (e && e.message && e.message.indexOf("no longer waiting") >= 0)) { location.reload(); return; }
+          // A mesh table that changed meanwhile (a newer one, or overtaken) is refused the same way.
+          if ((e && e.network) || (e && e.message && (e.message.indexOf("no longer waiting") >= 0 || e.message.indexOf("changed while you were approving") >= 0))) { location.reload(); return; }
           busy = false; label.textContent = original; approveBtn.disabled = !canApprove();
           if (!approveBtn.disabled) approveBtn.focus();
           rejectBtn.hidden = false;

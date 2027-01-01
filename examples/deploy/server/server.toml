@@ -56,6 +56,17 @@ approver = "alice"                    # the one sign-in user (the proxy's Remote
 # theme_dir = "/etc/greenshank/theme"  # optional: a theme kit (kit.css, kit-theme.js, kit.js,
                                       # fonts/, birds/ with greenshank.svg), read at start and
                                       # served under /theme/. Unset: the built-in plain look.
+# house_kit = "/srv/ui-kit"           # optional: a shared kit's folder (the kit's sealed
+                                      # releases and its current link). current/kit/ is served
+                                      # under /theme/ in place of theme_dir's, checked against its
+                                      # SHA256SUMS and followed on each request; a bad set is not
+                                      # used. Unset: theme_dir alone.
+# theme_names = { css = "kit.css", before_paint = "kit-theme.js", js = "kit.js" }
+                                      # optional, beside house_kit: the shared kit's own names for
+                                      # its stylesheet, its before-paint theme script and its shell
+                                      # script, as its SHA256SUMS lists them. A release that doesn't
+                                      # list them is not used. Unset: these. theme_dir's kit always
+                                      # uses these names.
 # house_apps = "/etc/greenshank/theme-apps.js"  # optional, beside a theme kit: its switcher's
                                       # list of apps, served at /theme/apps.js, read on each
                                       # request. Unset: no switcher.

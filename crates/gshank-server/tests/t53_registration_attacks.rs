@@ -89,6 +89,7 @@ fn world() -> World {
         run_dir: root.join("run"),
         root_requests: false,
         sealing: root.join("sealing"),
+        root_steps_done: root.join("root-steps/done.json"),
         seal_here: Some(gshank_receive::serve::SealHere {
             owner: gshank_receive::seal::Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
             sealed: root.join("sealed"),
@@ -100,6 +101,7 @@ fn world() -> World {
     let web = d.path().join("web.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: d.path().join("g.db"),
@@ -116,6 +118,8 @@ fn world() -> World {
             approver: "alice".into(),
             house_apps: None,
             theme_dir: None,
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into())]),

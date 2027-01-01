@@ -47,6 +47,21 @@ pub struct Config {
     /// a grant can't spill onto the account's other projects. Unscoped agents need none.
     #[serde(default)]
     pub root_steps: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// `[build_reads]`: the one account that may save other projects' RELEASE builds,
+    /// and the projects whose owners let it, each named on its own. None, or no projects: nobody.
+    /// Taking a project out of the list revokes it at the next start.
+    #[serde(default)]
+    pub build_reads: Option<BuildReads>,
+}
+
+/// `[build_reads]`: `reader` (one agent account; Greenshank's own, for its rehearsal rigs) and
+/// `projects` (empty by default: no project's builds are read).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildReads {
+    pub reader: String,
+    #[serde(default)]
+    pub projects: Vec<String>,
 }
 
 /// `[mesh]` (mesh-table-approval.md §2): the same keys, origin and range every mesh host pins.
@@ -127,10 +142,38 @@ pub struct WebConfig {
     /// the built-in plain look (docs/open-source-untie.md, "The theme kit at runtime").
     #[serde(default)]
     pub theme_dir: Option<PathBuf>,
+    /// A shared kit's folder, such as `/srv/ui-kit-v3`: its
+    /// `current/kit/` is served under `/theme/` in place of `theme_dir`'s, and followed on each
+    /// request, so a new kit needs no restart. A set that fails its sums is not used; the kit
+    /// before it stays, else `theme_dir`'s. Unset, `theme_dir` alone.
+    #[serde(default)]
+    pub house_kit: Option<PathBuf>,
+    /// The shared kit's own file names, as its `SHA256SUMS` lists them: its stylesheet, its
+    /// before-paint theme script and its shell script, served as `/theme/kit.css`,
+    /// `/theme/kit-theme.js` and `/theme/kit.js`. Only `house_kit` uses them: `theme_dir` is
+    /// filled under the served names. Unset, the served names.
+    #[serde(default)]
+    pub theme_names: ThemeNames,
     /// Projects whose release replaces a tool every agent session runs (a notes CLI, say,
     /// or gshank itself): their approval pages carry that flag. Unset, none do.
     #[serde(default)]
     pub every_session_projects: Vec<String>,
+}
+
+/// `[web] theme_names = { css = "…", before_paint = "…", js = "…" }`; a key left out keeps
+/// its default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ThemeNames {
+    pub css: String,
+    pub before_paint: String,
+    pub js: String,
+}
+
+impl Default for ThemeNames {
+    fn default() -> Self {
+        ThemeNames { css: "kit.css".into(), before_paint: "kit-theme.js".into(), js: "kit.js".into() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -158,6 +201,11 @@ pub struct BuildConfig {
     pub cargo_deny: Option<PathBuf>,
     #[serde(default)]
     pub deny_config: Option<PathBuf>,
+    /// The root-owned `cargo-nextest` program: a project's `test = "nextest"` check step
+    /// with args runs through it, offline, in the release build. Absent, such a step is
+    /// recorded `not run`.
+    #[serde(default)]
+    pub cargo_nextest: Option<PathBuf>,
     /// The hosts a release may fetch third-party files from (deploy-model §2). Empty
     /// means fetching is off: a release that asks to fetch fails with a clear message.
     #[serde(default)]
@@ -233,6 +281,28 @@ pub struct BuildHostConfig {
     /// Look for new release tags this often (minutes); off when absent.
     #[serde(default)]
     pub poll_minutes: Option<u64>,
+    /// The public half of the build host's build-line key, as its installer prints it
+    /// (`ed25519:<base64url>`; docs/cedar-signer-receiver.md §1b). Set, each build asks for
+    /// root's signed line with each env's last-deployed commit, and the server keeps the line
+    /// with the build, checked against this key. Absent, builds ask for none (a build host
+    /// older than the line refuses the ask). An older server refuses this key, so remove the
+    /// line before rolling back.
+    #[serde(default)]
+    pub line_key: Option<String>,
+}
+
+impl BuildHostConfig {
+    /// `line_key` as the raw 32-byte public key.
+    pub fn line_key(&self) -> Result<Option<Vec<u8>>> {
+        use base64::Engine;
+        let Some(k) = &self.line_key else { return Ok(None) };
+        let raw = k
+            .strip_prefix("ed25519:")
+            .and_then(|b| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b).ok())
+            .filter(|r| r.len() == 32)
+            .ok_or_else(|| anyhow::anyhow!("server.toml: [build_host] line_key must be ed25519:<base64url of 32 bytes>, as the build host's installer prints it"))?;
+        Ok(Some(raw))
+    }
 }
 
 fn default_fetch_max_mb() -> u64 {
@@ -248,7 +318,13 @@ pub fn fetch_host_ok(h: &str) -> bool {
 /// `cargo deny` needs both settings, each an absolute path to an existing file. A missing
 /// policy would make cargo deny quietly use its own looser defaults, and a relative one would
 /// be found inside the repo being checked.
+/// `cargo_nextest`, when set, must be the absolute path of an existing file too.
 pub fn check_deny(b: &BuildConfig) -> anyhow::Result<()> {
+    if let Some(p) = &b.cargo_nextest
+        && (!p.is_absolute() || !p.is_file())
+    {
+        anyhow::bail!("[build] cargo_nextest must be the absolute path of an existing file: {}", p.display());
+    }
     match (&b.cargo_deny, &b.deny_config) {
         (None, None) => Ok(()),
         (Some(prog), Some(policy)) => {
@@ -377,6 +453,32 @@ impl Config {
                 }
             }
         }
+        // Builds the tag poller asks for count as a project's own releases: no account may
+        // take its name.
+        if c.users.contains_key("tag-poller") {
+            bail!("server.toml: [users] can't name \"tag-poller\": it is the tag poller's own name");
+        }
+        if let Some(b) = &c.build_reads {
+            if c.users.get(&b.reader).is_none_or(|u| u.role != Role::Agent) {
+                bail!("server.toml: [build_reads] reader {:?} must be an agent account in [users] (never an owner or mesh)", b.reader);
+            }
+            // The shared `agent` account speaks for several projects: the grant is for Greenshank's
+            // own account only.
+            if b.reader == "agent" {
+                bail!("server.toml: [build_reads] reader can't be the shared \"agent\" account: name Greenshank's own account");
+            }
+            // An account limited to projects can't reach a build of another at all (its routes are
+            // scoped), so the grant would do nothing; say so instead of letting it look switched on.
+            if c.users.get(&b.reader).is_some_and(|u| u.projects.is_some()) {
+                bail!("server.toml: [build_reads] reader {:?} is limited to projects in [users]; the reader must be unscoped", b.reader);
+            }
+            if let Some(p) = b.projects.iter().find(|p| !crate::api::is_name(p, false)) {
+                bail!("server.toml: [build_reads] project {p:?} isn't a plain project name");
+            }
+            if b.projects.iter().collect::<std::collections::BTreeSet<_>>().len() != b.projects.len() {
+                bail!("server.toml: [build_reads] names a project twice");
+            }
+        }
         if c.users.values().any(|u| u.role == Role::Mesh) {
             let Some(m) = &c.mesh else { bail!("server.toml: a [users] entry has the mesh role, so [mesh] is required") };
             if c.web.as_ref().is_none_or(|w| w.origin != m.origin) {
@@ -395,6 +497,20 @@ impl Config {
             }
             if w.theme_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
                 bail!("server.toml: [web] theme_dir must be an absolute path");
+            }
+            if w.house_kit.as_ref().is_some_and(|d| !d.is_absolute()) {
+                bail!("server.toml: [web] house_kit must be an absolute path");
+            }
+            let n = &w.theme_names;
+            for (key, name) in [("css", &n.css), ("before_paint", &n.before_paint), ("js", &n.js)] {
+                if !crate::web::house_path_ok(name) {
+                    bail!(
+                        "server.toml: [web] theme_names: {key} = {name:?} is not a path inside the kit's folder (A-Z a-z 0-9 . _ - /, relative, no part empty or starting with . or -)"
+                    );
+                }
+            }
+            if n.css == n.before_paint || n.css == n.js || n.before_paint == n.js {
+                bail!("server.toml: [web] theme_names: css, before_paint and js must name three different files");
             }
             if w.approver.is_empty() || !c.users.get(&w.approver).is_some_and(|u| u.role == Role::Owner && u.projects.is_none()) {
                 bail!("server.toml: [web] approver {:?} must name a [users] entry with the owner role", w.approver);
@@ -435,6 +551,7 @@ impl Config {
             if !path_ok(&h.key) || !path_ok(&h.known_hosts) {
                 bail!("server.toml: [build_host] key and known_hosts must be absolute paths without spaces");
             }
+            h.line_key()?;
         }
         Ok(c)
     }
@@ -511,6 +628,7 @@ mod tests {
             poll_minutes: None,
             cargo_deny: prog.map(PathBuf::from),
             deny_config: policy.map(PathBuf::from),
+            cargo_nextest: None,
             fetch_hosts: vec!["github.com".into()],
             fetch_max_mb: 200,
             fetch_keys: BTreeMap::new(),
@@ -533,6 +651,22 @@ mod tests {
             assert!(!fetch_host_ok(bad), "{bad:?}");
         }
         assert!(!fetch_host_ok(&"a".repeat(254)), "too long");
+    }
+
+    #[test]
+    fn a_build_line_key_is_an_ed25519_public_key() {
+        let base = "socket = \"/s.sock\"\ndb = \"/s.db\"\nartifacts = \"/a\"\nusers = { alice = \"owner\" }\n";
+        let h = "[build_host]\naddress = \"10.0.0.17\"\nalias = \"build1\"\nuser = \"gshank-bh\"\nkey = \"/k\"\nknown_hosts = \"/kh\"\n";
+        let c = Config::parse(&format!("{base}{h}")).unwrap();
+        assert_eq!(c.build_host.unwrap().line_key().unwrap(), None);
+        let good = format!("ed25519:{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 32]));
+        let c = Config::parse(&format!("{base}{h}line_key = \"{good}\"\n")).unwrap();
+        assert_eq!(c.build_host.unwrap().line_key().unwrap(), Some(vec![7u8; 32]));
+        let short = format!("ed25519:{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 31]));
+        let padded = format!("{good}=");
+        for bad in [short.as_str(), padded.as_str(), &good[8..], "ed25519:", "ssh-ed25519 AAAA"] {
+            assert!(Config::parse(&format!("{base}{h}line_key = \"{bad}\"\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -624,6 +758,67 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("theme_dir must be an absolute path"), "{e}");
+        let e = Config::parse(&format!(
+            "{base}[web]\nsocket = \"/run/gshank/web.sock\"\norigin = \"https://greenshank.example.com\"\napprover = \"alice\"\nhouse_kit = \"ui-kit-v3\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("house_kit must be an absolute path"), "{e}");
+    }
+
+    #[test]
+    fn theme_names_default_to_the_served_names_and_a_bad_one_refuses_the_start() {
+        let base = "socket = \"/s.sock\"\ndb = \"/s.db\"\nartifacts = \"/a\"\nusers = { alice = \"owner\" }\n[web]\nsocket = \"/run/gshank/web.sock\"\norigin = \"https://greenshank.example.com\"\napprover = \"alice\"\n";
+        let names = |more: &str| Config::parse(&format!("{base}{more}")).map(|c| c.web.unwrap().theme_names);
+        let d = names("").unwrap();
+        assert_eq!((d.css.as_str(), d.before_paint.as_str(), d.js.as_str()), ("kit.css", "kit-theme.js", "kit.js"));
+        let n = names("theme_names = { css = \"site.css\", before_paint = \"site-theme.js\", js = \"ui/site.js\" }\n").unwrap();
+        assert_eq!((n.css.as_str(), n.before_paint.as_str(), n.js.as_str()), ("site.css", "site-theme.js", "ui/site.js"));
+        // A key left out keeps its default.
+        assert_eq!(names("theme_names = { css = \"site.css\" }\n").unwrap().js, "kit.js");
+        for (bad, want) in [
+            ("css = \"../site.css\"", "css = \"../site.css\" is not a path inside the kit's folder"),
+            ("css = \"/etc/site.css\"", "is not a path inside"),
+            ("before_paint = \".hidden.js\"", "before_paint = \".hidden.js\" is not a path inside"),
+            ("js = \"a//b.js\"", "js = \"a//b.js\" is not a path inside"),
+            ("js = \"\"", "is not a path inside"),
+            ("js = \"a b.js\"", "is not a path inside"),
+            ("js = \"kit.css\"", "three different files"),
+            ("colour = \"x.css\"", "unknown field"),
+        ] {
+            let e = format!("{:#}", names(&format!("theme_names = {{ {bad} }}\n")).unwrap_err());
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn build_reads_name_one_agent_and_plain_projects() {
+        let g = |more: &str| {
+            format!(
+                "socket = \"/s.sock\"\ndb = \"/s.db\"\nartifacts = \"/a\"\n[users]\nalice = \"owner\"\nbob = \"agent\"\nagent = \"agent\"\nagent-mon = {{ role = \"agent\", projects = [\"mon\"] }}\n{more}"
+            )
+        };
+        assert!(Config::parse(&g("")).unwrap().build_reads.is_none(), "none by default");
+        let c = Config::parse(&g("[build_reads]\nreader = \"bob\"\n")).unwrap();
+        assert!(c.build_reads.unwrap().projects.is_empty(), "no project unless named");
+        let c = Config::parse(&g("[build_reads]\nreader = \"bob\"\nprojects = [\"web\"]\n")).unwrap();
+        assert_eq!(c.build_reads.unwrap().projects, ["web"]);
+        for (t, want) in [
+            ("reader = \"alice\"", "must be an agent"),
+            ("reader = \"nobody\"", "must be an agent"),
+            ("reader = \"alice\"\nprojects = [\"web\"]", "never an owner"),
+            ("reader = \"bob\"\nprojects = [\"a b\"]", "isn't a plain project name"),
+            ("reader = \"bob\"\nprojects = [\"web\", \"web\"]", "twice"),
+            ("reader = \"bob\"\nreaders = [\"x\"]", "unknown field"),
+            ("reader = \"agent\"\nprojects = [\"web\"]", "can't be the shared"),
+            ("reader = \"agent-mon\"\nprojects = [\"web\"]", "must be unscoped"),
+        ] {
+            let e = Config::parse(&g(&format!("[build_reads]\n{t}\n"))).map(|_| ()).unwrap_err();
+            assert!(format!("{e:#}").contains(want), "{t}: {e:#}");
+        }
+        // The tag poller's name counts as a project's own release: no account may take it.
+        let e = Config::parse("socket = \"/s.sock\"\ndb = \"/s.db\"\nartifacts = \"/a\"\n[users]\nalice = \"owner\"\ntag-poller = \"agent\"\n").map(|_| ()).unwrap_err();
+        assert!(format!("{e:#}").contains("can't name \"tag-poller\""), "{e:#}");
     }
 
     #[test]
@@ -765,5 +960,12 @@ mod tests {
         assert!(check_deny(&build(Some("/bin/sh"), None)).is_err(), "both or neither");
         assert!(check_deny(&build(Some("/bin/sh"), Some("/nonexistent/deny.toml"))).is_err(), "a missing policy");
         assert!(check_deny(&build(Some("/bin/sh"), Some("deny.toml"))).is_err(), "relative: would be the repo's");
+        let mut b = build(None, None);
+        b.cargo_nextest = Some("/bin/sh".into());
+        assert!(check_deny(&b).is_ok());
+        b.cargo_nextest = Some("cargo-nextest".into());
+        assert!(check_deny(&b).is_err(), "cargo_nextest: relative");
+        b.cargo_nextest = Some("/nonexistent/cargo-nextest".into());
+        assert!(check_deny(&b).is_err(), "cargo_nextest: missing");
     }
 }

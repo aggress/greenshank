@@ -122,6 +122,18 @@ pub enum Action {
     /// a root step (docs/root-step.md): the host takes the commit's bytes from it, and git
     /// there hashes every object, so nothing in it needs trusting.
     Bundle { mirror: PathBuf, commit: String },
+    /// Where `commit` sits on `main` (docs/cedar-signer-receiver.md §1b), written to the job
+    /// folder as `lineage.json`: whether it is on main's first-parent chain, and if so its
+    /// first-parent count (`main_gen`, the root commit being 1). A mirror without `main` has
+    /// no commit on it.
+    Lineage { mirror: PathBuf, commit: String },
+    /// For each commit last deployed to an env of the project (`lasts`, sorted, each once:
+    /// docs/cedar-signer-receiver.md §1b), what root's build line binds: written to the job
+    /// folder as `bases.json` (per commit, whether the mirror knows it and whether it is an
+    /// ancestor of `commit`) and, for each known one, `diff-<i>`, `notes-<i>` and `subjects-<i>`
+    /// of `<last>..commit`. A file over [`BASE_FILE_MAX`], or past [`BASE_FILES_MAX`] in all,
+    /// is left out: the line then says none for it.
+    Bases { mirror: PathBuf, commit: String, lasts: Vec<String> },
     /// Download `url` to `dest` (a path the server chose, in the fetch folder outside the
     /// source tree), https only, the host checked against `hosts` before any connection and
     /// again on every redirect, at most `max_bytes`, and its sha256 checked while streaming
@@ -182,6 +194,11 @@ pub struct Changes {
     pub dependencies_more: usize,
     /// Why dependency changes couldn't be worked out, if they couldn't.
     pub dependencies_unknown: Option<String>,
+    /// The mirror's branches that contain the release's commit, as of its last fetch (at most
+    /// 20, sorted); `None` from a build host that doesn't say (older than this field). An
+    /// approval page marks a release whose commit isn't on `main`.
+    #[serde(default)]
+    pub branches: Option<Vec<String>>,
 }
 
 /// The most bytes kept from one git command; the rest is read and thrown away.
@@ -233,11 +250,6 @@ pub trait Runner: Send + Sync {
     fn run_heavy(&self, d: &Dirs, tag: &str, job: &Job, _say: &mut dyn FnMut(&str)) -> Result<JobResult> {
         self.run(d, tag, job)
     }
-    /// The id of `group`, which [`run_step`] gives the folders a job writes in; `None` leaves
-    /// the server's own (tests, where the job is the current user).
-    fn gid(&self, _group: &str) -> Result<Option<u32>> {
-        Ok(None)
-    }
     /// Stop anything left running by an earlier server (called at start).
     fn stop_all(&self) {}
     /// Stop the job units whose tags match one of `ids` (systemd's glob, e.g. `[0-9]*` or
@@ -247,6 +259,22 @@ pub trait Runner: Send + Sync {
     /// sweep moves the tag's `job/`, so no job outlives the folder its bind root was made from.
     fn tag_at_rest(&self, _tag: &str) -> Result<()> {
         Ok(())
+    }
+    /// Root's signer replaying a build from what root kept (crate::line): `Some` answers the
+    /// step from root's copies instead of running it, and nothing is made in `builds/`.
+    fn replay(&self, _d: &Dirs, _tag: &str, _step: &str, _job: &Job) -> Option<Result<JobResult>> {
+        None
+    }
+    /// Whether this runner only replays (crate::line): then an operation's end cleans nothing
+    /// and asks for no line.
+    fn replays(&self) -> bool {
+        false
+    }
+    /// A finished release build's line from root's signer (docs/cedar-signer-receiver.md
+    /// §1b), asked for before the build's folders are cleaned: what to tell the build's log,
+    /// if anything. No line never fails the build: the release then asks the approver.
+    fn sign(&self, _d: &Dirs, _tag: &str, _req: &crate::line::LineRequest) -> Result<Option<Signed>> {
+        Ok(None)
     }
 }
 
@@ -561,6 +589,36 @@ fn run_job_inner(dir: &Path, log: &std::fs::File) -> Result<i32> {
                 "migrations": config.deploy.migrations,
                 "notes": config.deploy.notes,
             });
+            // What defines passing (docs/cedar-releases.md §2), for the approval policy: the
+            // check steps and each script their `run` steps name, as they are in this tree.
+            // The check steps themselves, which the release build also runs (§1 "Checks passed").
+            release["steps"] = serde_json::json!(config.steps);
+            // Read here, where the tree is readable: whether the project has its
+            // own deny policy, and which cargo subcommands its cargo config aliases.
+            let tree = dest.join("src");
+            release["deny_policy"] = serde_json::json!(DENY_POLICIES.iter().any(|f| std::fs::symlink_metadata(tree.join(f)).is_ok_and(|m| m.is_file())));
+            release["aliased"] = serde_json::json!(["build", "check", "clippy", "doc", "test"].into_iter().filter(|sub| aliased(&tree, sub).is_some()).collect::<Vec<_>>());
+            // None (a link among them) leaves it out: then the release asks.
+            if let Some(paths) = check_paths(&dest.join("src"), &config.steps)? {
+                release["check_fp"] = serde_json::json!(gshank_core::check_fingerprint(&gshank_core::steps_hash(&config.steps), &paths));
+            }
+            // A release with no Cargo.toml (a CSS and JS kit, say) builds no Rust: the
+            // builder skips vendor, deny, compile and test, and runs only its own `run` checks
+            // from [build]. Written only for such a release, so a Rust release's file is unchanged
+            // (an older builder refuses a kit's file: unknown fields).
+            if std::fs::symlink_metadata(dest.join("src").join("Cargo.toml")).is_err() {
+                release["cargo"] = serde_json::json!(false);
+                let checks: Vec<serde_json::Value> = config
+                    .steps
+                    .iter()
+                    .filter_map(|st| match &st.kind {
+                        gshank_core::config::StepKind::Run(cmd) => Some(serde_json::json!({ "run": cmd, "timeout": st.timeout_s, "env": st.env })),
+                        _ => None,
+                    })
+                    .collect();
+                release["skipped"] = serde_json::json!(config.steps.len() - checks.len());
+                release["checks"] = serde_json::json!(checks);
+            }
             // A Windows release's own commands, only when it has them.
             if !config.release.build.is_empty() {
                 release["build"] = serde_json::json!(config.release.build);
@@ -586,6 +644,18 @@ fn run_job_inner(dir: &Path, log: &std::fs::File) -> Result<i32> {
         }
         Action::Bundle { mirror, commit } => {
             bundle(mirror, commit, &dir.join("bundle"), &job.env)?;
+            Ok(0)
+        }
+        Action::Lineage { mirror, commit } => {
+            let l = lineage(mirror, commit, &job.env)?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(O_NOFOLLOW).open(dir.join("lineage.json"))?;
+            std::io::Write::write_all(&mut f, &serde_json::to_vec(&l)?)?;
+            Ok(0)
+        }
+        Action::Bases { mirror, commit, lasts } => {
+            let found = bases(mirror, commit, lasts, dir, &job.env)?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(O_NOFOLLOW).open(dir.join("bases.json"))?;
+            std::io::Write::write_all(&mut f, &serde_json::to_vec(&found)?)?;
             Ok(0)
         }
         Action::Changes { mirror, from, to } | Action::ScriptDiff { mirror, from, to, .. } => {
@@ -1020,8 +1090,142 @@ fn records_in(dir: &Path) -> Vec<gshank_core::FetchRecord> {
     }
 }
 
+/// What one path a check step names is in the exported tree (docs/cedar-releases.md §2).
+enum Named {
+    Absent,
+    /// It, a folder on its way, or something inside it is a symbolic link: never followed.
+    Link,
+    /// `file <sha256>` or `folder <sha256 of its sorted listing>`, or `other` (not a file or folder).
+    Is(String),
+}
+
+fn hex(d: impl AsRef<[u8]>) -> String {
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What `rel` (plain components, from [`gshank_core::run_step_words`]) is under `src`.
+fn named(src: &Path, rel: &str) -> Result<Named> {
+    let mut at = src.to_path_buf();
+    for part in rel.split('/') {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => return Ok(Named::Link),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ENAMETOOLONG)) => return Ok(Named::Absent),
+            Err(e) => bail!("cannot read {rel}: {e}"),
+        }
+    }
+    entry(&at, rel)
+}
+
+/// A file's or folder's [`Named`], read without following any link. A folder's is the sha256
+/// of its entries in name order, each framed as name, then what it is.
+fn entry(at: &Path, rel: &str) -> Result<Named> {
+    use sha2::{Digest, Sha256};
+    let m = std::fs::symlink_metadata(at).with_context(|| format!("cannot read {rel}"))?;
+    if m.file_type().is_symlink() {
+        return Ok(Named::Link);
+    }
+    if m.is_dir() {
+        let mut names: Vec<std::ffi::OsString> =
+            std::fs::read_dir(at).with_context(|| format!("cannot list {rel}"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+        names.sort();
+        let mut h = Sha256::new();
+        for n in names {
+            let what = match entry(&at.join(&n), rel)? {
+                Named::Link => return Ok(Named::Link),
+                Named::Absent => "absent".to_string(),
+                Named::Is(w) => w,
+            };
+            for b in [std::os::unix::ffi::OsStrExt::as_bytes(n.as_os_str()), what.as_bytes()] {
+                h.update((b.len() as u64).to_be_bytes());
+                h.update(b);
+            }
+        }
+        return Ok(Named::Is(format!("folder {}", hex(h.finalize()))));
+    }
+    if !m.is_file() {
+        return Ok(Named::Is("other".into()));
+    }
+    let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_NONBLOCK).open(at) {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Named::Link),
+        Err(e) => bail!("cannot open {rel}: {e}"),
+    };
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf).with_context(|| format!("cannot read {rel}"))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(Named::Is(format!("file {}", hex(h.finalize()))))
+}
+
+/// Every path the check steps name, with what it is in `src`, for
+/// [`gshank_core::check_fingerprint`]: each word that names something, and each strong word
+/// that names nothing (as `absent`); each word also under every folder its own step names
+/// (`cd scripts && ./check.sh`). None if any of them is or holds a link: no fingerprint, so the
+/// release asks.
+fn check_paths(src: &Path, steps: &[gshank_core::Step]) -> Result<Option<Vec<(String, String)>>> {
+    let mut out = BTreeMap::new();
+    // A deny or nextest step passes by these files as much as by its own words.
+    if steps.iter().any(|s| matches!(s.kind, gshank_core::StepKind::Deny | gshank_core::StepKind::Test(_))) {
+        for p in CHECK_CONFIGS {
+            match named(src, p)? {
+                Named::Link => return Ok(None),
+                Named::Absent => out.insert(p.to_string(), "absent".to_string()),
+                Named::Is(w) => out.insert(p.to_string(), w),
+            };
+        }
+    }
+    for words in gshank_core::run_step_words(steps) {
+        let mut tries: Vec<(String, bool)> = words.iter().map(|w| (w.path.clone(), w.strong)).collect();
+        for d in &words {
+            if matches!(named(src, &d.path)?, Named::Is(ref w) if w.starts_with("folder ")) {
+                tries.extend(words.iter().filter(|w| w.path != d.path).map(|w| (format!("{}/{}", d.path, w.path), false)));
+            }
+        }
+        for (p, strong) in tries {
+            match named(src, &p)? {
+                Named::Link => return Ok(None),
+                Named::Absent if strong => {
+                    out.insert(p, "absent".to_string());
+                }
+                Named::Absent => {}
+                Named::Is(w) => {
+                    out.insert(p, w);
+                }
+            }
+        }
+    }
+    Ok(Some(out.into_iter().collect()))
+}
+
 /// A release is never checked against an advisory database older than this.
 pub const ADVISORIES_MAX_AGE: Duration = Duration::from_secs(7 * 86400);
+
+/// Where cargo deny looks for a project's policy, beside its manifest.
+const DENY_POLICIES: [&str; 3] = ["deny.toml", ".deny.toml", ".cargo/deny.toml"];
+
+/// The files beside the manifest that define what a deny or nextest check step passes:
+/// fingerprinted with the steps, absent ones too.
+const CHECK_CONFIGS: [&str; 6] = ["deny.toml", ".deny.toml", ".cargo/deny.toml", ".config/nextest.toml", ".cargo/config", ".cargo/config.toml"];
+
+/// Which of the project's cargo config files gives `sub` an `[alias]`, if any. A file that
+/// can't be read as TOML counts as one that might.
+fn aliased(src: &Path, sub: &str) -> Option<&'static str> {
+    [".cargo/config", ".cargo/config.toml"].into_iter().find(|f| match std::fs::symlink_metadata(src.join(f)) {
+        Err(_) => false,
+        Ok(m) if !m.is_file() => true,
+        Ok(_) => match read_untrusted(&src.join(f), 1 << 20).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| t.parse::<toml::Table>().ok()) {
+            None => true,
+            Some(t) => t.get("alias").and_then(|a| a.as_table()).is_some_and(|a| a.contains_key(sub)),
+        },
+    })
+}
 
 /// Where gshank-fetch keeps the stub manifest `cargo deny fetch db` runs from.
 pub fn deny_stub(cargo_home: &Path) -> PathBuf {
@@ -1149,7 +1353,154 @@ fn export(mirror: &Path, commit: &str, dest: &Path, env: &BTreeMap<String, Strin
     ar.set_preserve_permissions(false);
     ar.set_unpack_xattrs(false);
     ar.unpack(&src).context("cannot unpack the source")?;
+    same_as_tree(mirror, commit, &src, env)
+}
+
+/// Most bytes `git ls-tree` may give for one commit's tree.
+const MAX_TREE_LIST: u64 = 256 << 20;
+
+/// What ships is exactly the commit: `git archive` applies the tree's own `.gitattributes`
+/// (`export-ignore` leaves files out, `export-subst` rewrites them), so the unpacked folder
+/// must hold every file and link of `git ls-tree -r`, nothing else, each with its blob's bytes
+/// (hashed by git with no filters). A submodule is an empty folder in the export.
+fn same_as_tree(mirror: &Path, commit: &str, src: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    use std::collections::BTreeSet;
+    use std::io::Write;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let git_cmd = || {
+        let mut c = Command::new("git");
+        c.args(&git(mirror)[1..]).env_clear().envs(env);
+        c
+    };
+    let mut ls = git_cmd()
+        .args(["ls-tree", "-r", "-z", "--full-tree", &format!("{commit}^{{commit}}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("cannot run git ls-tree")?;
+    let mut list = Vec::new();
+    ls.stdout.take().expect("piped").take(MAX_TREE_LIST + 1).read_to_end(&mut list)?;
+    if !ls.wait()?.success() || list.len() as u64 > MAX_TREE_LIST {
+        bail!("git ls-tree of {commit} failed or is too long");
+    }
+    // path -> blob id, for files and links; submodules apart.
+    let mut want: BTreeMap<Vec<u8>, (bool, String)> = BTreeMap::new();
+    let mut modules: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in list.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t').context("git ls-tree gave an odd line")?;
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let mut f = meta.split(' ');
+        let (mode, id) = (f.next().unwrap_or(""), f.nth(1).unwrap_or("").to_string());
+        let path = entry[tab + 1..].to_vec();
+        // A crafted tree can name one path twice; git archive then writes both.
+        let twice = match mode {
+            "100644" | "100755" => want.insert(path.clone(), (false, id)).is_some() || modules.contains(&path),
+            "120000" => want.insert(path.clone(), (true, id)).is_some() || modules.contains(&path),
+            "160000" => !modules.insert(path.clone()) || want.contains_key(&path),
+            _ => bail!("git ls-tree gave an odd mode {mode}"),
+        };
+        if twice {
+            bail!("commit {commit}'s tree names {} twice; refused", escape(&path));
+        }
+    }
+    // Everything unpacked, by path below src.
+    let mut found: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        for e in std::fs::read_dir(src.join(&rel))? {
+            let e = e?;
+            let r = rel.join(e.file_name());
+            let kind = e.file_type()?;
+            let key = r.as_os_str().as_bytes().to_vec();
+            if kind.is_dir() && !modules.contains(&key) {
+                todo.push(r);
+            } else if kind.is_dir() {
+                if std::fs::read_dir(src.join(&r))?.next().is_some() {
+                    bail!("the export doesn't match commit {commit}: submodule {} isn't empty; refused", escape(&key));
+                }
+            } else if kind.is_file() || kind.is_symlink() {
+                found.push((key, kind.is_symlink()));
+            } else {
+                bail!("the export doesn't match commit {commit}: {} is neither a file nor a link; refused", escape(&key));
+            }
+        }
+    }
+    // export-ignore on a submodule drops its empty folder.
+    for m in &modules {
+        if !std::fs::symlink_metadata(src.join(std::ffi::OsStr::from_bytes(m))).is_ok_and(|md| md.is_dir()) {
+            bail!("the export doesn't match commit {commit}: submodule {} has no folder in the export (export-ignore can do that); refused", escape(m));
+        }
+    }
+    for (path, link) in &found {
+        match want.get(path) {
+            Some((l, _)) if l == link => {}
+            _ => bail!("the export doesn't match commit {commit}: {} isn't in its tree as it is (a .gitattributes can do that); refused", escape(path)),
+        }
+    }
+    if found.len() != want.len() {
+        let have: BTreeSet<&Vec<u8>> = found.iter().map(|(p, _)| p).collect();
+        let gone = want.keys().find(|p| !have.contains(p)).map(|p| escape(p)).unwrap_or_default();
+        bail!("the export doesn't match commit {commit}: {gone} is in its tree but not in the export (export-ignore can do that); refused");
+    }
+    // Each file's bytes, hashed as a blob with no filters: one git for every plain path (a
+    // line each), and one for each link or path with a newline in it or a carriage return at
+    // its end (git reads each line without one, so `f\r` would be hashed as `f`).
+    let (many, few): (Vec<_>, Vec<_>) = found.iter().partition(|(p, link)| !link && !p.contains(&b'\n') && !p.ends_with(b"\r"));
+    let mut paths = Vec::new();
+    for (p, _) in &many {
+        paths.extend_from_slice(src.join(std::ffi::OsStr::from_bytes(p)).as_os_str().as_bytes());
+        paths.push(b'\n');
+    }
+    let mut c = git_cmd()
+        .args(["hash-object", "--no-filters", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("cannot run git hash-object")?;
+    let mut input = c.stdin.take().expect("piped");
+    let writer = std::thread::spawn(move || input.write_all(&paths));
+    let mut ids = String::new();
+    c.stdout.take().expect("piped").take(80 * many.len() as u64 + 80).read_to_string(&mut ids)?;
+    let wrote = writer.join().map_err(|_| anyhow::anyhow!("hash-object's writer panicked"))?;
+    if !c.wait()?.success() || wrote.is_err() || ids.lines().count() != many.len() {
+        bail!("git hash-object of the export failed");
+    }
+    let mut got: Vec<(&Vec<u8>, String)> = many.iter().map(|(p, _)| p).zip(ids.lines().map(str::to_string)).collect();
+    for (p, link) in &few {
+        let full = src.join(std::ffi::OsStr::from_bytes(p));
+        let bytes = if *link { std::fs::read_link(&full)?.into_os_string().into_vec() } else { std::fs::read(&full)? };
+        got.push((p, blob_id(&git_cmd, &bytes)?));
+    }
+    for (path, id) in got {
+        if id != want[path].1 {
+            bail!("the export doesn't match commit {commit}: {} differs from its blob (export-subst can do that); refused", escape(path));
+        }
+    }
     Ok(())
+}
+
+/// The blob id git gives these bytes, in the mirror's own hash.
+fn blob_id(git_cmd: &dyn Fn() -> Command, bytes: &[u8]) -> Result<String> {
+    use std::io::Write;
+    let mut c = git_cmd().args(["hash-object", "--no-filters", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut input = c.stdin.take().expect("piped");
+    let data = bytes.to_vec();
+    let writer = std::thread::spawn(move || input.write_all(&data));
+    let mut out = String::new();
+    c.stdout.take().expect("piped").take(200).read_to_string(&mut out)?;
+    let wrote = writer.join().map_err(|_| anyhow::anyhow!("hash-object's writer panicked"))?;
+    if !c.wait()?.success() {
+        bail!("git hash-object failed");
+    }
+    wrote?;
+    Ok(out.trim().to_string())
+}
+
+/// A path for a message: its bytes as text, controls escaped.
+fn escape(path: &[u8]) -> String {
+    gshank_core::rootfile::escape_line(path)
 }
 
 /// Run git and keep at most 4 MB of its output, so a huge blob can't fill memory.
@@ -1163,6 +1514,133 @@ fn git_out(mirror: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Resu
         bail!("git {} failed", args.first().unwrap_or(&""));
     }
     Ok(kept)
+}
+
+/// Where a commit sits on `main`: [`Action::Lineage`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lineage {
+    pub on_main: bool,
+    pub main_gen: Option<u64>,
+}
+
+/// `commit` is on main's first-parent chain when main's first-parent count, less the commit's
+/// own, steps back along that chain to exactly the commit. Three small answers from git, so a
+/// long history is never read whole.
+fn lineage(mirror: &Path, commit: &str, env: &BTreeMap<String, String>) -> Result<Lineage> {
+    if !is_commit(commit) {
+        bail!("not a commit id");
+    }
+    let count = |args: &[&str]| -> Result<u64> {
+        let out = git_out(mirror, args, env)?;
+        String::from_utf8_lossy(&out).trim().parse::<u64>().context("git rev-list --count")
+    };
+    let none = Lineage { on_main: false, main_gen: None };
+    // No main at all (a repo whose branch is named otherwise): nothing is on it.
+    if git_out(mirror, &["rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"], env).is_err() {
+        return Ok(none);
+    }
+    let at_gen = count(&["rev-list", "--first-parent", "--count", commit])?;
+    let main = count(&["rev-list", "--first-parent", "--count", "refs/heads/main"])?;
+    if at_gen == 0 || at_gen > main {
+        return Ok(none);
+    }
+    let skip = format!("--skip={}", main - at_gen);
+    let at = git_out(mirror, &["rev-list", "--first-parent", &skip, "--max-count=1", "refs/heads/main"], env)?;
+    if String::from_utf8_lossy(&at).trim() == commit { Ok(Lineage { on_main: true, main_gen: Some(at_gen) }) } else { Ok(none) }
+}
+
+/// One last-deployed commit, as [`Action::Bases`] found it in the mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseFound {
+    pub last: String,
+    /// The mirror has it as a commit.
+    pub known: bool,
+    /// It is an ancestor of the build's commit; none when it isn't known.
+    pub ancestor: Option<bool>,
+}
+
+/// The largest diff, notes or subjects file [`Action::Bases`] keeps, and the most it keeps
+/// in all (root's seal copies at most 2 GiB from a step).
+pub const BASE_FILE_MAX: u64 = 64 << 20;
+pub const BASE_FILES_MAX: u64 = 1 << 30;
+
+/// `git -c core.attributesFile=/dev/null -c attr.tree=<empty tree> diff --text …`
+/// (docs/cedar-releases.md §7): no attribute from the repo or anywhere else changes it.
+fn base_diff_args(empty: &str, last: &str, commit: &str) -> Vec<String> {
+    let attr = format!("attr.tree={empty}");
+    ["-c", "core.attributesFile=/dev/null", "-c", &attr, "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "-M", last, commit, "--"]
+        .map(String::from)
+        .to_vec()
+}
+
+fn bases(mirror: &Path, commit: &str, lasts: &[String], dir: &Path, env: &BTreeMap<String, String>) -> Result<Vec<BaseFound>> {
+    if !is_commit(commit) || lasts.iter().any(|l| !is_commit(l)) || lasts.windows(2).any(|w| w[0] >= w[1]) || lasts.len() > gshank_statement::MAX_LINE_ENVS {
+        bail!("not a list of commit ids");
+    }
+    let empty = empty_tree(mirror, env)?;
+    let mut budget = BASE_FILES_MAX;
+    let mut found = Vec::new();
+    for (i, last) in lasts.iter().enumerate() {
+        let spec = format!("{last}^{{commit}}");
+        if git_status(mirror, &["cat-file", "-e", &spec], env)? != Some(0) {
+            found.push(BaseFound { last: last.clone(), known: false, ancestor: None });
+            continue;
+        }
+        let ancestor = match git_status(mirror, &["merge-base", "--is-ancestor", last, commit], env)? {
+            Some(0) => true,
+            Some(1) => false,
+            _ => bail!("git merge-base failed"),
+        };
+        let range = format!("{last}..{commit}");
+        let files: [(&str, Vec<String>); 3] = [
+            ("diff", base_diff_args(&empty, last, commit)),
+            ("notes", ["log", "-z", "--no-color", "--no-decorate", "--no-show-signature", "--format=%H%n%B", &range, "--"].map(String::from).to_vec()),
+            ("subjects", ["log", "--no-color", "--no-decorate", "--no-show-signature", "--format=%H %s", &range, "--"].map(String::from).to_vec()),
+        ];
+        for (what, args) in files {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let cap = BASE_FILE_MAX.min(budget);
+            if let Some(n) = git_to_file(mirror, &args, env, &dir.join(format!("{what}-{i}")), cap)? {
+                budget -= n;
+            }
+        }
+        found.push(BaseFound { last: last.clone(), known: true, ancestor: Some(ancestor) });
+    }
+    Ok(found)
+}
+
+/// git's exit code (`None` if a signal ended it), its output thrown away.
+fn git_status(mirror: &Path, args: &[&str], env: &BTreeMap<String, String>) -> Result<Option<i32>> {
+    let s = Command::new("git").args(&git(mirror)[1..]).args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    Ok(s.code())
+}
+
+/// git's output into a new file `out`, made 0644, when it is at most `cap` bytes: its length.
+/// Longer, the file is removed and `None` returned. git failing is an error.
+fn git_to_file(mirror: &Path, args: &[&str], env: &BTreeMap<String, String>, out: &Path, cap: u64) -> Result<Option<u64>> {
+    let mut child = Command::new("git").args(&git(mirror)[1..]).args(args).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut src = child.stdout.take().expect("stdout was set to piped at spawn");
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(O_NOFOLLOW).open(out)?;
+    let n = std::io::copy(&mut (&mut src).take(cap + 1), &mut f)?;
+    if n > cap {
+        // Over the cap: stop git now, so one huge diff can't spend the step's time for every env.
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(f);
+        std::fs::remove_file(out)?;
+        return Ok(None);
+    }
+    std::io::copy(&mut src, &mut std::io::sink())?;
+    let ok = child.wait()?.success();
+    if !ok {
+        drop(f);
+        std::fs::remove_file(out)?;
+        bail!("git {} failed", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).unwrap_or(&""));
+    }
+    f.sync_all()?;
+    Ok(Some(n))
 }
 
 /// `git bundle create` refuses a bare commit id, so the commit gets a ref of its own for the
@@ -1416,7 +1894,34 @@ fn changes_in(mirror: &Path, from: Option<&str>, to: &str, only: Option<&str>, e
     }
     let dependencies_more = dependencies.len().saturating_sub(500);
     dependencies.truncate(500);
-    Ok(Changes { commits, commits_more, deploy_diff, deploy_diff_truncated, deploy_files, dependencies, dependencies_more, dependencies_unknown })
+    let branches = match only {
+        Some(_) => None,
+        None => Some(branches_containing(mirror, to, env)?),
+    };
+    Ok(Changes { commits, commits_more, deploy_diff, deploy_diff_truncated, deploy_files, dependencies, dependencies_more, dependencies_unknown, branches })
+}
+
+/// The mirror's branches (refs/heads) that contain `commit`, sorted with main first, at most 20,
+/// each at most 200 characters of plain printable text.
+fn branches_containing(mirror: &Path, commit: &str, env: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    let out = git_out(mirror, &["for-each-ref", "--format=%(refname)", "--contains", commit, "refs/heads"], env)?;
+    let mut b: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.strip_prefix("refs/heads/"))
+        .filter(|n| !n.is_empty())
+        // Shown on the page: a character that isn't plain printable text becomes '?', which no
+        // ref name holds, so a mangled name can never read as main; dropping it instead could
+        // leave an empty list and a false "no branch holds it".
+        .map(|n| n.chars().take(200).map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect::<String>())
+        .collect();
+    b.sort();
+    // main first: it's the one the page asks about.
+    if let Some(i) = b.iter().position(|n| n == "main") {
+        let m = b.remove(i);
+        b.insert(0, m);
+    }
+    b.truncate(20);
+    Ok(b)
 }
 
 /// Work out `Changes` as gshank-fetch (the mirror's owner) and read the result safely.
@@ -1478,39 +1983,35 @@ fn server_folder(p: &Path, mode: u32, gid: Option<u32>) -> Result<()> {
 /// later one: `builds/<tag>` (0755: no job can add or rename anything in it), its `work/`
 /// (1770, group gshank-work: both users' scratch) and `steps/<tag>` (0700: out of every job's
 /// reach).
-fn open_tag(r: &dyn Runner, d: &Dirs, tag: &str) -> Result<()> {
+fn open_tag(d: &Dirs, tag: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     plain_name("tag", tag)?;
-    server_folder(&d.builds.join(tag), 0o755, None)?;
-    server_folder(&d.work(tag), 0o1770, r.gid("gshank-work")?)?;
+    // The server makes builds/<tag>; root's seal takes it at the first step (root, group
+    // gshank, 1775), and the server makes each job/ in it.
+    let b = d.builds.join(tag);
+    if std::fs::symlink_metadata(&b).is_ok_and(|m| m.is_dir() && m.uid() == 0) {
+        return server_folder(&d.steps.join(tag), 0o700, None);
+    }
+    server_folder(&b, 0o755, None)?;
+    // `work/` is root's: the seal makes it at the operation's first step (crate::seal).
     server_folder(&d.steps.join(tag), 0o700, None)
 }
 
-/// `job.json`, written fresh into the folder the server just made: never through a link, and
-/// its group and mode set on the open file.
-fn write_job_json(dir: &Path, job: &Job, gid: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// `job.json` written new into `dir` (never through a link), the server's alone (0600): root's
+/// seal reads it at the step's start and replaces it with its own (crate::seal).
+fn write_job_json(dir: &Path, job: &Job) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(O_NOFOLLOW).open(dir.join("job.json")).context("job.json")?;
-    if let Some(g) = gid {
-        std::os::unix::fs::fchown(&f, None, Some(g))?;
-    }
-    f.set_permissions(std::fs::Permissions::from_mode(0o640))?;
     std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(job)?)?;
     Ok(())
 }
 
-/// A fresh job folder (refused if anything is already there): made 0700, `job.json` written
-/// (the job's user can read it but not replace it), and only then opened to the job: sticky,
-/// group of the job's user.
-fn make_job_dir(dir: &Path, job: &Job, gid: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+/// A fresh job folder (refused if anything is already there), 0700 with its `job.json`: the
+/// server is in none of the job users' groups, so root's seal opens it to the job at the start
+/// and gives it back at the end (crate::seal).
+fn make_job_dir(dir: &Path, job: &Job) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(dir).with_context(|| format!("job folder {} already exists", dir.display()))?;
-    write_job_json(dir, job, gid)?;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | libc::O_DIRECTORY).open(dir)?;
-    if let Some(g) = gid {
-        std::os::unix::fs::fchown(&f, None, Some(g))?;
-    }
-    f.set_permissions(std::fs::Permissions::from_mode(0o1770))?;
-    Ok(())
+    write_job_json(dir, job)
 }
 
 /// `from` renamed to `to`, refused if `to` exists (renameat2 with RENAME_NOREPLACE).
@@ -1557,14 +2058,19 @@ pub fn run_step_heavy(r: &dyn Runner, d: &Dirs, tag: &str, step: &str, job: Job,
 
 fn run_step_with(r: &dyn Runner, d: &Dirs, tag: &str, step: &str, mut job: Job, heavy: Option<&mut dyn FnMut(&str)>) -> Result<JobResult> {
     plain_name("step", step)?;
-    open_tag(r, d, tag)?;
-    let (group, tmp) = match job.who {
-        Who::Fetch => ("gshank-fetch", "tmp-fetch"),
-        Who::Build => ("gshank-build", "tmp-build"),
+    if !r.replays() {
+        open_tag(d, tag)?;
+    }
+    let tmp = match job.who {
+        Who::Fetch => "tmp-fetch",
+        Who::Build => "tmp-build",
     };
     job.env.insert("TMPDIR".into(), d.work(tag).join(tmp).display().to_string());
+    if let Some(res) = r.replay(d, tag, step, &job) {
+        return res;
+    }
     let dir = d.job(tag);
-    make_job_dir(&dir, &job, r.gid(group)?)?;
+    make_job_dir(&dir, &job)?;
     let res = match heavy {
         Some(say) => r.run_heavy(d, tag, &job, say),
         None => r.run(d, tag, &job),
@@ -1582,6 +2088,10 @@ fn run_step_with(r: &dyn Runner, d: &Dirs, tag: &str, step: &str, mut job: Job, 
 /// inside a job's; whatever a job left there is removed by a clean job per user, each removing
 /// what it owns. A failure is logged and left for the next sweep or prune.
 pub fn clean_tag(r: &dyn Runner, d: &Dirs, tag: &str) {
+    use std::os::unix::fs::MetadataExt;
+    if r.replays() {
+        return;
+    }
     let gone = |p: &Path| match std::fs::remove_dir(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -1593,12 +2103,21 @@ pub fn clean_tag(r: &dyn Runner, d: &Dirs, tag: &str) {
             let _ = gone(&work.join(t));
         }
         gone(&work)?;
-        gone(&d.builds.join(tag))
+        // Root's empty builds/<tag> in root's builds/: root's tmpfiles rule removes it.
+        let b = d.builds.join(tag);
+        if std::fs::symlink_metadata(&b).is_ok_and(|m| m.uid() == 0) && std::fs::read_dir(&b)?.next().is_none() {
+            return Ok(());
+        }
+        gone(&b)
     };
     if quick().is_ok() {
         return;
     }
     for who in [Who::Build, Who::Fetch] {
+        // Root's stop removes work/ once a clean step leaves it empty: no second clean then.
+        if std::fs::symlink_metadata(&work).is_err() {
+            break;
+        }
         let name = if who == Who::Fetch { "clean-fetch" } else { "clean-build" };
         let step = match std::fs::symlink_metadata(d.step(tag, name)) {
             Err(_) => name.to_string(),
@@ -1658,7 +2177,9 @@ const MAX_RESULTS: u64 = 64 * 1024;
 fn verdict_lines(path: &Path) -> Result<Vec<String>> {
     match read_untrusted(path, MAX_RESULTS) {
         Ok(b) => Ok(String::from_utf8_lossy(&b).split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')).map(str::to_string).collect()),
-        Err(_) if std::fs::symlink_metadata(path).is_err() => Ok(vec![]),
+        // Not there yet: no lines. Told by the open's own error, not by a second look, which
+        // could find the file root made in between and fail the step.
+        Err(e) if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)) => Ok(vec![]),
         Err(e) => Err(e),
     }
 }
@@ -1671,7 +2192,7 @@ fn denied(e: &anyhow::Error) -> bool {
 
 /// The verdict `line` gives a job that ran in `dir`: a timeout is reported the way the runner
 /// saw it (a failed job, no records: it did not finish).
-fn verdict(line: &str, dir: &Path) -> JobResult {
+pub(crate) fn verdict(line: &str, dir: &Path) -> JobResult {
     let (ok, timed_out) = unit_verdict(line);
     if timed_out {
         return JobResult { ok: false, timed_out: true, records: vec![] };
@@ -1685,22 +2206,34 @@ fn verdict(line: &str, dir: &Path) -> JobResult {
 pub struct Direct;
 
 impl Runner for Direct {
-    fn run(&self, d: &Dirs, tag: &str, _job: &Job) -> Result<JobResult> {
+    fn run(&self, d: &Dirs, tag: &str, job: &Job) -> Result<JobResult> {
         std::fs::create_dir_all(&d.results)?;
-        let results = d.results.join(tag);
-        let n = verdict_lines(&results)?.len();
+        let (l, ids) = (crate::seal::Layout::of(d), crate::seal::Ids::test());
         let dir = d.job(tag);
-        let line = match run_job(&dir) {
-            Ok(code) => format!("{code} {}", if code == 0 { "success" } else { "exit-code" }),
-            // run_job's own error (gshank's, not the log's): the only way this is a timeout.
-            Err(e) if e.downcast_ref::<Timeout>().is_some() => format!("{JOB_TIMEOUT_EXIT} exit-code"),
-            Err(e) => return Err(e),
+        // A unit's $INVOCATION_ID: 32 hex digits, new for each run.
+        let inv = format!("{}{}{}", nonce()?, nonce()?, &nonce()?[..8]);
+        // As the unit: root's seal first (a failed start runs no job), the job, then root's
+        // stop, which writes the verdict line.
+        let line = match crate::seal::start(&l, &ids, tag, job.who, &inv) {
+            Err(e) => {
+                eprintln!("gshank seal: {e:#}");
+                ("".to_string(), "exit-code".to_string())
+            }
+            Ok(()) => match run_job(&dir) {
+                Ok(code) => (code.to_string(), if code == 0 { "success" } else { "exit-code" }.to_string()),
+                // run_job's own error (gshank's, not the log's): the only way this is a timeout.
+                Err(e) if e.downcast_ref::<Timeout>().is_some() => (JOB_TIMEOUT_EXIT.to_string(), "exit-code".to_string()),
+                Err(e) => return Err(e),
+            },
         };
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).custom_flags(O_NOFOLLOW).open(&results)?;
-        std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())?;
-        let lines = verdict_lines(&results)?;
-        let line = lines.get(n).with_context(|| format!("{} has no line {}", results.display(), n + 1))?;
-        Ok(verdict(line, &dir))
+        let line = match crate::seal::stop(&l, &ids, tag, job.who, &inv, &line.0, &line.1) {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("gshank seal: {e:#}");
+                crate::seal::SEAL_FAILED.to_string()
+            }
+        };
+        Ok(verdict(&line, &dir))
     }
 }
 
@@ -1713,11 +2246,15 @@ pub trait Ctl: Send + Sync {
     fn stop(&self, units: &[String]);
     /// `systemctl show -P ActiveState`, or what went wrong.
     fn active_state(&self, unit: &str) -> String;
-    fn gid(&self, group: &str) -> Option<u32>;
     /// The unit's state and how its `ExecStartPre` ended, if it has, in one
     /// `systemctl show`. The default knows no `ExecStartPre`.
     fn unit_status(&self, unit: &str) -> UnitStatus {
         UnitStatus { active: self.active_state(unit), start_pre: None }
+    }
+    /// Start a oneshot unit and wait for it to end (`systemctl start`): an error unless it
+    /// ended well. The unit's own `TimeoutStartSec` bounds the wait.
+    fn run_oneshot(&self, unit: &str) -> Result<()> {
+        bail!("cannot run {unit} here")
     }
 }
 
@@ -1786,6 +2323,13 @@ impl Ctl for SystemCtl {
         }
         Ok(())
     }
+    fn run_oneshot(&self, unit: &str) -> Result<()> {
+        let st = Command::new("/usr/bin/systemctl").args(["start", unit]).stdin(Stdio::null()).stdout(Stdio::null()).status()?;
+        if !st.success() {
+            bail!("{unit} failed ({st}); see journalctl -u {unit}");
+        }
+        Ok(())
+    }
     fn stop(&self, units: &[String]) {
         // Never the connection: under the build host, stdin and stdout are hub1's socket.
         let _ = Command::new("/usr/bin/systemctl").arg("stop").args(units).stdin(Stdio::null()).stdout(Stdio::null()).status();
@@ -1803,13 +2347,6 @@ impl Ctl for SystemCtl {
             Ok(o) => UnitStatus { active: format!("unknown ({})", o.status), start_pre: None },
             Err(e) => UnitStatus { active: format!("unknown ({e})"), start_pre: None },
         }
-    }
-    fn gid(&self, group: &str) -> Option<u32> {
-        let text = std::fs::read_to_string("/etc/group").ok()?;
-        text.lines().find_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            (f.first() == Some(&group)).then(|| f.get(2)?.parse().ok()).flatten()
-        })
     }
 }
 
@@ -2075,7 +2612,8 @@ impl Systemd {
                     }
                     return Err(Self::start_failure(&unit, pre.as_ref(), fields.last().copied().unwrap_or(""), self.start_limit));
                 }
-                if granted.is_none() {
+                // Root's seal refused the step before the lease was asked for: a failed step.
+                if granted.is_none() && line != crate::seal::SEAL_FAILED {
                     say(&format!("memory granted after {} s", started.elapsed().as_secs()));
                 }
                 return Ok(verdict(&line, &d.job(tag)));
@@ -2114,10 +2652,6 @@ impl Systemd {
 }
 
 impl Runner for Systemd {
-    fn gid(&self, group: &str) -> Result<Option<u32>> {
-        Ok(Some(self.ctl.gid(group).with_context(|| format!("no group {group}"))?))
-    }
-
     fn run(&self, d: &Dirs, tag: &str, job: &Job) -> Result<JobResult> {
         let unit = if job.who == Who::Fetch { format!("gshank-fetch@{tag}.service") } else { format!("gshank-build@{tag}.service") };
         let (result, n) = self.ready(d, tag)?;
@@ -2136,6 +2670,43 @@ impl Runner for Systemd {
 
     fn run_heavy(&self, d: &Dirs, tag: &str, job: &Job, say: &mut dyn FnMut(&str)) -> Result<JobResult> {
         if self.lease == MemoryLease::Unit && job.who == Who::Build { self.run_in_heavy(d, tag, job, say) } else { self.run(d, tag, job) }
+    }
+
+    /// Root's signer, where it is installed: the claims in `builds/<tag>/`, then
+    /// `gshank-sign@<tag>.service` (a oneshot: `systemctl start` waits for it). The line it
+    /// wrote is read back from root's `sealed/<tag>/` only to tell the build's log.
+    fn sign(&self, d: &Dirs, tag: &str, req: &crate::line::LineRequest) -> Result<Option<Signed>> {
+        if std::fs::symlink_metadata(crate::line::SIGN_UNIT_FILE).is_err() {
+            return Ok(None);
+        }
+        let path = d.builds.join(tag).join(crate::line::REQUEST);
+        let _ = std::fs::remove_file(&path);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(O_NOFOLLOW).open(&path).and_then(|mut f| {
+            // Readable by root's signer, which has no CAP_DAC_OVERRIDE: the server's umask
+            // (0077 under its unit) would leave the file 0600.
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            std::io::Write::write_all(&mut f, &serde_json::to_vec(req).map_err(std::io::Error::other)?)
+        });
+        let res = written.context("the line request").and_then(|()| self.ctl.run_oneshot(&format!("{}@{tag}.service", crate::line::SIGN_TEMPLATE)));
+        // Gone before the clean, which wants builds/<tag> empty.
+        let _ = std::fs::remove_file(&path);
+        res?;
+        let sealed = crate::seal::sealed_dir(&d.builds).join(tag);
+        let text = String::from_utf8(read_untrusted(&sealed.join(crate::line::LINE), 64 * 1024).context("the signed line")?).context("the signed line")?;
+        let sig = String::from_utf8(read_untrusted(&sealed.join(crate::line::SIG), 4096).context("the line's signature")?).context("the line's signature")?;
+        let line = gshank_statement::BuildLine::parse(&text).map_err(|e| anyhow::anyhow!("the signed line: {e}"))?;
+        let said = format!(
+            "build line: signed by root (key {}): on main {}, {} jobs hashed, checks {}, {} envs ({} with a diff, {} with a test list at L)",
+            line.key,
+            line.main_gen.map_or("no".to_string(), |g| format!("yes (generation {g})")),
+            line.jobs.trim_start_matches("sha256:").get(..12).unwrap_or_default(),
+            if line.checks_ok { "all passed" } else { "not all passed" },
+            line.bases.len(),
+            line.bases.iter().filter(|b| b.diff.is_some()).count(),
+            line.bases.iter().filter(|b| b.tests_base.is_some()).count(),
+        );
+        Ok(Some(Signed { line: text, sig, said }))
     }
 
     fn tag_at_rest(&self, tag: &str) -> Result<()> {
@@ -2174,6 +2745,9 @@ pub struct Dirs {
     pub artifacts: PathBuf,
     /// `cargo deny` on every release build: (program, the owner's policy file).
     pub deny: Option<(PathBuf, PathBuf)>,
+    /// The `cargo-nextest` program: a check step `test = "nextest"` with args runs through it.
+    /// None: such a step is recorded `not run`.
+    pub nextest: Option<PathBuf>,
     /// The hosts a release may fetch third-party files from; empty means fetching
     /// is off, and a release that asks to fetch fails.
     pub fetch_hosts: Vec<String>,
@@ -2253,11 +2827,206 @@ struct ReleaseSpec {
     build: Vec<String>,
     #[serde(default)]
     test: Vec<String>,
+    /// False when the commit has no Cargo.toml: no Rust to vendor, check, build or test.
+    #[serde(default = "yes")]
+    cargo: bool,
+    /// Such a release's own `run` steps from [build], run offline before it is packed.
+    #[serde(default)]
+    checks: Vec<KitCheck>,
+    /// How many of its [build] steps aren't `run` steps (cargo, test, fmt, deny): skipped.
+    #[serde(default)]
+    skipped: usize,
     #[serde(default)]
     migrations: Option<String>,
     #[serde(default)]
     notes: Vec<String>,
+    /// What defines passing (docs/cedar-releases.md §2): [`gshank_core::check_fingerprint`].
+    #[serde(default)]
+    check_fp: Option<String>,
+    /// The project's check steps (`[build] steps`), run after its tests (docs/cedar-releases.md §1).
+    #[serde(default)]
+    steps: Vec<gshank_core::Step>,
+    /// Whether the tree has its own deny policy: without one, its deny step is `not run`.
+    #[serde(default)]
+    deny_policy: bool,
+    /// The cargo subcommands the tree's cargo config aliases: those steps are `not run`.
+    #[serde(default)]
+    aliased: Vec<String>,
 }
+
+/// One of the project's check steps as the release build ran it (docs/cedar-releases.md §1):
+/// its label and `passed`, `failed`, `timed out`, `not run: <why>` or `covered: <by what>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRun {
+    pub step: String,
+    pub result: String,
+}
+
+/// The most check steps a release build runs, and the longest each may take.
+const OWN_STEPS_MAX: usize = 40;
+const OWN_STEP_MAX_S: u64 = 3600;
+/// The longest a recorded step label or result may be, in characters.
+const CHECK_TEXT_MAX: usize = 200;
+
+/// A recorded check, its texts made plain: control characters become spaces, and each is cut
+/// to [`CHECK_TEXT_MAX`] characters (a `run` step's label is its whole command).
+fn check_run(step: &str, result: &str) -> CheckRun {
+    let plain = |t: &str| {
+        let mut o: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(CHECK_TEXT_MAX).collect();
+        if t.chars().count() > CHECK_TEXT_MAX {
+            o.push('…');
+        }
+        o
+    };
+    CheckRun { step: plain(step), result: plain(result) }
+}
+
+/// Whether a recorded check is as [`check_run`] makes it (the build host's word is re-checked).
+pub(crate) fn plain_check(r: &CheckRun) -> bool {
+    [&r.step, &r.result].iter().all(|t| t.chars().count() <= CHECK_TEXT_MAX + 1 && !t.chars().any(char::is_control))
+}
+
+/// Why a check step's args aren't ones a release build runs, or None: only
+/// args that choose what is built and how hard it is tested, never what is tested or where.
+/// cargo and nextest take `--profile`, `--features`/`-F`, `--all-features`,
+/// `--no-default-features`, `--release`, `--no-fail-fast`, `-j`/`--jobs` (1 to 64); nextest also
+/// `--test-threads` (1 to 64) and `--retries` (0 to 5); build, check and clippy also
+/// `--all-targets`, and clippy after `--` only `-D`/`-W`/`-A`/`-F` and a lint name. Anything
+/// else (a filter, `--no-run`, `--manifest-path`, `-p`, `--config`, `--help`, test-binary args
+/// after `--`) could make a step pass with nothing checked: refused.
+fn own_args_refusal(kind: &gshank_core::StepKind, args: &[String]) -> Option<String> {
+    use gshank_core::StepKind;
+    let (nextest, cargo_sub) = match kind {
+        StepKind::Test(_) => (true, "test"),
+        StepKind::Cargo(sub) => (false, sub.as_str()),
+        StepKind::Fmt | StepKind::Deny => return (!args.is_empty()).then(|| "this step takes no args".to_string()),
+        StepKind::Run(_) => return None,
+    };
+    let word = |v: &str, extra: &[char]| !v.is_empty() && v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c) || extra.contains(&c));
+    let number = |v: &str, lo: u32, hi: u32| v.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n));
+    let refuse = |a: &str| Some(format!("its arg {} isn't one a release build runs", a.chars().filter(|c| !c.is_control()).take(64).collect::<String>()));
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            if cargo_sub != "clippy" {
+                return refuse(a);
+            }
+            let rest = &args[i + 1..];
+            let mut j = 0;
+            while j < rest.len() {
+                let (flag, lint) = match rest[j].as_str() {
+                    f @ ("-D" | "-W" | "-A" | "-F") => {
+                        j += 1;
+                        (f, rest.get(j).map(String::as_str).unwrap_or(""))
+                    }
+                    f if f.len() > 2 && ["-D", "-W", "-A", "-F"].contains(&&f[..2]) => (&f[..2], &f[2..]),
+                    f => return refuse(f),
+                };
+                if !word(lint, &[':']) {
+                    return refuse(&format!("{flag} {lint}"));
+                }
+                j += 1;
+            }
+            return None;
+        }
+        // `--flag=value` and `--flag value` alike.
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (a, None),
+        };
+        let takes = |ok: &dyn Fn(&str) -> bool, i: &mut usize| -> bool {
+            match inline {
+                Some(v) => ok(v),
+                None => {
+                    *i += 1;
+                    args.get(*i).is_some_and(|v| ok(v))
+                }
+            }
+        };
+        let fine = match flag {
+            "--all-features" | "--no-default-features" | "--release" | "--no-fail-fast" if inline.is_none() => true,
+            "--all-targets" if inline.is_none() && !nextest && cargo_sub != "doc" => true,
+            "--profile" => takes(&|v| word(v, &[]), &mut i),
+            "--features" | "-F" => takes(&|v| word(v, &['/', ',', ' ']), &mut i),
+            "-j" | "--jobs" => takes(&|v| number(v, 1, 64), &mut i),
+            "--test-threads" if nextest => takes(&|v| number(v, 1, 64), &mut i),
+            "--retries" if nextest => takes(&|v| number(v, 0, 5), &mut i),
+            _ => false,
+        };
+        if !fine {
+            return refuse(a);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// For each of release.json's check steps (the export job's user wrote them), why it won't
+/// run, or None: more than [`OWN_STEPS_MAX`] of them, a timeout over [`OWN_STEP_MAX_S`] s, a
+/// cargo subcommand gshank.toml doesn't allow, over 64 args or 4096 bytes a field or a NUL,
+/// or env that names the build's own (PATH, HOME, TMPDIR, LD_*, GSHANK_*, RUSTC*, RUSTUP_*,
+/// and cargo's home, target, build, source, registry, net and alias settings, NEXTEST_*), or args
+/// [`own_args_refusal`] refuses. A refused step is
+/// recorded `not run`, never fails the build: gshank.toml allows all of these.
+fn own_step_refusals(steps: &[gshank_core::Step]) -> Vec<Option<String>> {
+    use gshank_core::StepKind;
+    if steps.len() > OWN_STEPS_MAX {
+        return vec![Some(format!("over {OWN_STEPS_MAX} check steps, so none ran")); steps.len()];
+    }
+    let plain = |t: &str| t.len() <= 4096 && !t.contains('\0');
+    let theirs = |k: &str| {
+        ["PATH", "HOME", "TMPDIR", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO"].contains(&k)
+            || ["LD_", "GSHANK_", "RUSTC", "RUSTUP_", "CARGO_BUILD_", "CARGO_SOURCE_", "CARGO_REGISTR", "CARGO_NET_", "CARGO_TARGET_", "CARGO_INSTALL_", "CARGO_ALIAS_", "NEXTEST_"]
+                .iter()
+                .any(|p| k.starts_with(p))
+    };
+    steps
+        .iter()
+        .map(|st| {
+            let value = match &st.kind {
+                StepKind::Cargo(sub) if !gshank_core::config::CARGO_SUBCOMMANDS.contains(&sub.as_str()) => return Some(format!("cargo {sub} isn't a check step")),
+                StepKind::Cargo(sub) => sub.as_str(),
+                StepKind::Test(x) | StepKind::Run(x) => x.as_str(),
+                StepKind::Fmt | StepKind::Deny => "",
+            };
+            if let Some(why) = own_args_refusal(&st.kind, &st.args) {
+                return Some(why);
+            }
+            if st.timeout_s == 0 || st.timeout_s > OWN_STEP_MAX_S {
+                return Some(format!("a release build gives a check step 1 to {OWN_STEP_MAX_S} s"));
+            }
+            if !plain(value) || st.args.len() > 64 || !st.args.iter().all(|a| plain(a)) {
+                return Some("over 64 args, over 4096 bytes, or a NUL".into());
+            }
+            for (k, v) in &st.env {
+                if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || theirs(k) || !plain(v) {
+                    return Some(format!("its env sets {}, which the build sets itself", k.chars().filter(|c| !c.is_control()).take(64).collect::<String>()));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One `run` step of a release with no Cargo.toml, as the export job wrote it (untrusted).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KitCheck {
+    run: String,
+    timeout: u64,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+/// The most checks such a release may run, and the longest each may take.
+const KIT_CHECKS_MAX: usize = 20;
+const KIT_CHECK_MAX_S: u64 = 1800;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2278,6 +3047,28 @@ pub struct Built {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<gshank_core::FileHash>,
+    /// What defines passing (docs/cedar-releases.md §2): the check steps and the scripts their
+    /// `run` steps name, as the export found them. None from a build host older than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_fp: Option<String>,
+    /// The project's check steps as this build ran them (docs/cedar-releases.md §1). None from a
+    /// build host older than this, or when the build ran none of them (aarch64, Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<CheckRun>>,
+    /// Root's build line and its signature line (docs/cedar-signer-receiver.md §1b), as the
+    /// build host's signer wrote them. A build host sends them only to a server that asked
+    /// (an older one refuses fields it doesn't know); the server verifies them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_sig: Option<String>,
+}
+
+/// What root's signer gave a build: the line, its signature line, and a line for the log.
+pub struct Signed {
+    pub line: String,
+    pub sig: String,
+    pub said: String,
 }
 
 /// How a release build runs the project's tests. Per project, set by the owner on the
@@ -2286,7 +3077,8 @@ pub struct Built {
 pub struct TestSettings {
     /// The test step's time limit, in minutes (default 30, max 180).
     pub minutes: u32,
-    /// How many jobs the tests run with: `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (default 4, 1-64).
+    /// How many jobs the tests run with: `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (default 4,
+    /// 1-64 accepted, at most `MAX_JOBS` used).
     pub jobs: u32,
     /// The tests' timezone, e.g. `Europe/London` (default `UTC`).
     pub tz: String,
@@ -2298,6 +3090,10 @@ impl Default for TestSettings {
     }
 }
 
+/// The cap on a build's parallel jobs: with no limit, cargo runs one job per core, and sixteen
+/// C++ compiles at once have taken a build host's memory down.
+pub const MAX_JOBS: u32 = 8;
+
 impl TestSettings {
     /// Build the effective settings from the project's stored (nullable) values, replacing
     /// anything missing or out of range with the default. This is a safety net: the range
@@ -2305,7 +3101,7 @@ impl TestSettings {
     pub fn new(minutes: Option<i64>, jobs: Option<i64>, tz: Option<String>) -> Self {
         Self {
             minutes: minutes.filter(|m| (1..=180).contains(m)).unwrap_or(30) as u32,
-            jobs: jobs.filter(|j| (1..=64).contains(j)).unwrap_or(4) as u32,
+            jobs: jobs.filter(|j| (1..=64).contains(j)).unwrap_or(4).min(MAX_JOBS as i64) as u32,
             tz: tz.filter(|t| tz_ok(t)).unwrap_or_else(|| "UTC".into()),
         }
     }
@@ -2455,6 +3251,16 @@ pub fn vendor_modes_argv(vendor: &Path) -> Vec<String> {
 /// vendored crates and strip debug info (function names stay, so backtraces still read and
 /// releases stay small). Command-line config beats the repo's own [profile.release] and any
 /// source replacement in its .cargo/config.toml.
+/// The build host's own target triple, as cargo names it.
+const HOST_TRIPLE: &str = if cfg!(target_arch = "aarch64") { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+
+/// Test binaries run as themselves: a committed `.cargo/config.toml`
+/// `[target.<triple>]` or `[target.'cfg(…)']` `runner = "true"` would otherwise make every
+/// test "pass" without running. `/usr/bin/env` just runs the binary it is given.
+pub fn runner_cfg() -> Vec<String> {
+    vec!["--config".into(), format!("target.{HOST_TRIPLE}.runner=\"/usr/bin/env\"")]
+}
+
 pub fn vendored_cfg(vendor: &Path) -> Vec<String> {
     vec![
         "--config".into(),
@@ -2521,7 +3327,14 @@ pub(crate) fn nonce() -> Result<String> {
 /// `GSHANK_RELEASE` and `GSHANK_COMMIT`, so a project can build them into its version
 /// string and its health check can report exactly what is running.
 #[allow(clippy::too_many_arguments)] // each is a distinct fact about the build
-pub fn release_build(
+pub fn release_build(r: &dyn Runner, d: &Dirs, build_id: i64, project: &str, repo: &str, commit: &str, release: &str, test: &TestSettings, say: impl FnMut(&str)) -> Result<Built> {
+    release_build_with(r, d, build_id, project, repo, commit, release, test, &[], say)
+}
+
+/// [`release_build`] with each env's last-deployed commit (`bases`, checked with
+/// [`crate::line::bases_ok`]): root's line then binds the diff, notes and subjects from each.
+#[allow(clippy::too_many_arguments)] // as release_build
+pub fn release_build_with(
     r: &dyn Runner,
     d: &Dirs,
     build_id: i64,
@@ -2530,9 +3343,32 @@ pub fn release_build(
     commit: &str,
     release: &str,
     test: &TestSettings,
-    mut say: impl FnMut(&str),
+    bases: &[crate::line::Base],
+    say: impl FnMut(&str),
 ) -> Result<Built> {
     let tag = format!("{build_id}-{}", nonce()?);
+    release_build_at(r, d, &tag, build_id, project, repo, commit, release, test, bases, say)
+}
+
+/// [`release_build`] as operation `tag`: root's signer replays a build under the tag it ran as.
+#[allow(clippy::too_many_arguments)] // as release_build
+pub fn release_build_at(
+    r: &dyn Runner,
+    d: &Dirs,
+    tag: &str,
+    build_id: i64,
+    project: &str,
+    repo: &str,
+    commit: &str,
+    release: &str,
+    test: &TestSettings,
+    bases: &[crate::line::Base],
+    mut say: impl FnMut(&str),
+) -> Result<Built> {
+    if !crate::line::bases_ok(bases) {
+        bail!("not a list of envs and commits this build takes");
+    }
+    let tag = tag.to_string();
     let mirror = d.mirrors.join(format!("{project}.git"));
     // The build's own scratch (docs/build-disk.md §3): `export/` is gshank-fetch's (made by the
     // export step, 0755), so no build-user step can plant anything in it before a later fetch
@@ -2581,7 +3417,11 @@ pub fn release_build(
         let job = Job { who, action, env, timeout_s };
         // Only the steps that compile and test the project's code wait for memory; the
         // small steps around them never wait behind a whole build's lease.
-        let r = if who == Who::Build && matches!(name, "build" | "test") { run_step_heavy(r, d, &tag, name, job, say)? } else { run_step(r, d, &tag, name, job)? };
+        let r = if who == Who::Build && (matches!(name, "build" | "test") || name.starts_with("own-build-")) {
+            run_step_heavy(r, d, &tag, name, job, say)?
+        } else {
+            run_step(r, d, &tag, name, job)?
+        };
         if !r.ok {
             if r.timed_out {
                 bail!(Timeout { secs: timeout_s });
@@ -2625,6 +3465,18 @@ pub fn release_build(
         if !String::from_utf8_lossy(&log).lines().any(|l| l == "reachable") {
             bail!("commit {commit} is not on any branch or tag of {project}");
         }
+        // 2a. Where the commit sits on main, for root's build line (the signer reads root's
+        //     copy of lineage.json; the server doesn't use it).
+        step("lineage", Who::Fetch, Action::Lineage { mirror: mirror.clone(), commit: commit.to_string() }, 120, &mut say)?;
+        // 2b. From each commit last deployed to an env, the diff, notes and subjects to this
+        //     one, for root's line (the signer hashes root's copies). Never fails the build:
+        //     a failure leaves them out, and the line says none.
+        let mut lasts: Vec<String> = bases.iter().filter_map(|b| b.last.clone()).collect();
+        lasts.sort();
+        lasts.dedup();
+        if !lasts.is_empty() && step("bases", Who::Fetch, Action::Bases { mirror: mirror.clone(), commit: commit.to_string(), lasts }, 600, &mut say).is_err() {
+            say("bases: none (the line goes without each env's diff, notes and subjects)");
+        }
         // 3. Export the commit's tree (network; no repo code).
         step("export", Who::Fetch, Action::Export { mirror: mirror.clone(), commit: commit.to_string(), dest: export_dir.clone() }, 300, &mut say)?;
         // 3a. Read the release's [release] section from release.json, which the export job's
@@ -2634,6 +3486,9 @@ pub fn release_build(
         //     asks for one, up front.
         let spec: ReleaseSpec = serde_json::from_slice(&read_untrusted(&done("export").join("release.json"), 64 * 1024)?).context("release.json")?;
         gshank_core::Deploy::check(spec.migrations.as_deref(), &spec.notes).with_context(|| "release.json")?;
+        if spec.check_fp.as_deref().is_some_and(|f| f.len() != 64 || !f.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) {
+            bail!("release.json: check_fp is not a sha256 in lowercase hex");
+        }
         let spec_release = gshank_core::Release {
             binaries: spec.binaries.clone(),
             include: spec.include.clone(),
@@ -2702,128 +3557,166 @@ pub fn release_build(
         } else {
             None
         };
-        // 3b. Vendor the dependencies (network; no repo code).
-        // Pin crates.io, overriding any source replacement in the repo's .cargo/config.toml.
-        let vend = vec![
-            cargo.clone(),
-            "vendor".into(),
-            "--locked".into(),
-            "--versioned-dirs".into(),
-            "--quiet".into(),
-            "--config".into(),
-            "source.gshank-cratesio.registry=\"sparse+https://index.crates.io/\"".into(),
-            "--config".into(),
-            "source.crates-io.replace-with=\"gshank-cratesio\"".into(),
-            vendor.display().to_string(),
-        ];
-        // The repo's .cargo is moved aside for the duration of each fetch step's cargo
-        // command (RunShielded): with the network on, its proxies, source replacement
-        // and rustc wrappers would steer the fetch, while the no-network build and test
-        // steps still read it as before (the command restores it when it finishes).
-        step("vendor", Who::Fetch, Action::RunShielded { argv: vend, cwd: src.clone(), aside: export_dir.join(".cargo-hidden") }, 900, &mut say)?;
-        // A project with no dependencies vendors nothing, and cargo makes no folder.
-        if std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.is_dir()) {
-            // `cargo vendor` copies a link in a crate's source as a plain file holding what it
-            // points at, with its mode: a link to a file only gshank-fetch may read (a repo key)
-            // would become readable by the build below. No crate's extracted source may hold one.
-            step("vendor-links", Who::Fetch, run(vendor_links_argv(&d.cargo_home.join("registry/src")), &d.mirrors), 300, &mut say)?;
-            step("vendor-modes", Who::Fetch, run(vendor_modes_argv(&vendor), &d.mirrors), 120, &mut say)?;
+        // A release with no Cargo.toml ships files only (`include` and `deploy/`), so it
+        // has nothing to vendor, check with cargo deny, compile or test: it runs its own
+        // `run` checks offline in a copy of the tree, and is packed from the commit's tree.
+        let kit = !spec.cargo;
+        if kit {
+            if !spec.binaries.is_empty() {
+                bail!("this release lists binaries, but its commit has no Cargo.toml to build them from");
+            }
+            if spec.target.is_some() || !spec.build.is_empty() || !spec.test.is_empty() {
+                bail!("a release with no Cargo.toml has no build target or build commands: remove [release] target, build and test");
+            }
+            if spec.checks.len() > KIT_CHECKS_MAX {
+                bail!("a release with no Cargo.toml runs at most {KIT_CHECKS_MAX} checks");
+            }
+            for c in &spec.checks {
+                if c.run.trim().is_empty() || c.run.len() > 4096 || c.timeout == 0 || c.timeout > KIT_CHECK_MAX_S {
+                    bail!("release.json: a check must be a command of at most 4096 bytes, with a timeout of 1 to {KIT_CHECK_MAX_S} s");
+                }
+                if c.env.keys().any(|k| {
+                    k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || matches!(k.as_str(), "PATH" | "HOME" | "GSHANK_RELEASE" | "GSHANK_COMMIT")
+                }) {
+                    bail!("release.json: a check's env names letters, digits and _ only, and not PATH, HOME or GSHANK_*");
+                }
+            }
+            say("no Cargo.toml: files only, so no vendor, cargo deny, compile or cargo test");
+            if spec.skipped > 0 {
+                say(&format!("{} [build] step(s) skipped: only run steps run without a Cargo.toml", spec.skipped));
+            }
         }
-        // The dependency graph, with the same vendored source as the build (crates.io
-        // crates appear in the server's vendor folder, so their manifests pass): every
-        // package's manifest must lie in the exported source or that vendor folder. A
-        // [patch] or path dependency anywhere else would make the release build and
-        // ship code from anywhere the build users can read. (`cargo vendor` above has
-        // already parsed such manifests, read-only; nothing of theirs has run.)
-        let meta =
-            vec![cargo.clone(), "metadata".into(), "--format-version".into(), "1".into(), "--frozen".into(), "--offline".into()].into_iter().chain(vendored_cfg(&vendor)).collect();
-        step("dependencies", Who::Fetch, Action::Metadata { argv: meta, cwd: src.clone(), aside: export_dir.join(".cargo-hidden") }, 600, &mut say)?;
-        check_manifest_paths(&read_untrusted(&done("dependencies").join("metadata.json"), 16 * 1024 * 1024)?, &src, &vendor, None).with_context(|| "dependencies")?;
-        // 3b. cargo deny: known security advisories, banned crates, and crates from anywhere
-        //     but crates.io. The database is fetched with network as gshank-fetch (it never
-        //     reads the repo's dependencies); the check runs offline as gshank-build, with the
-        //     owner's policy, never the repo's.
-        if let Some((deny, policy)) = &d.deny {
-            let deny = deny.display().to_string();
-            let policy = policy.display().to_string();
-            let common = |manifest: &Path, extra: &[&str]| -> Vec<String> {
-                let mut v: Vec<String> =
-                    vec![deny.clone(), "-L".into(), "error".into(), "--color".into(), "never".into(), "--manifest-path".into(), manifest.display().to_string()];
-                v.extend(extra.iter().map(|s| s.to_string()));
-                v
-            };
-            let fetch_db = common(&deny_stub(&d.cargo_home).join("Cargo.toml"), &["--config", &policy, "fetch", "db"]);
-            // When the database was last refreshed is kept by the server, in a folder neither
-            // build user can reach: a failed refresh rewrites the database's own FETCH_HEAD, so
-            // cargo deny's own age check can't be relied on then.
-            let marker = d.artifacts.join(".advisories-refreshed");
-            if step("advisories", Who::Fetch, Action::FetchDb { argv: fetch_db }, 300, &mut say).is_ok() {
-                // A fresh file renamed into place, whoever owned the old one.
-                let tmp = d.artifacts.join(".advisories-refreshed.tmp");
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::write(&tmp, b"").and_then(|()| std::fs::rename(&tmp, &marker)).with_context(|| format!("cannot record the advisory refresh in {}", marker.display()))?;
-            } else {
-                let age = std::fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                match age {
-                    Some(a) if a <= ADVISORIES_MAX_AGE => say(&format!("advisories: couldn't refresh the database; checking against the one from {} h ago", a.as_secs() / 3600)),
-                    Some(a) => bail!(
-                        "cargo deny: the advisory database couldn't be refreshed, and the last good one is {} days old (limit {})",
-                        a.as_secs() / 86400,
-                        ADVISORIES_MAX_AGE.as_secs() / 86400
-                    ),
-                    None => bail!("cargo deny: the advisory database couldn't be fetched, and there has never been a good one"),
-                }
-            }
-            let db = export_dir.join("advisory-dbs");
-            let cp = vec![
-                "cp".into(),
-                "-R".into(),
-                "--no-dereference".into(),
-                "--preserve=timestamps".into(),
-                d.cargo_home.join("advisory-dbs").display().to_string(),
-                db.display().to_string(),
+        if !kit {
+            // 3b. Vendor the dependencies (network; no repo code).
+            // Pin crates.io, overriding any source replacement in the repo's .cargo/config.toml.
+            let vend = vec![
+                cargo.clone(),
+                "vendor".into(),
+                "--locked".into(),
+                "--versioned-dirs".into(),
+                "--quiet".into(),
+                "--config".into(),
+                "source.gshank-cratesio.registry=\"sparse+https://index.crates.io/\"".into(),
+                "--config".into(),
+                "source.crates-io.replace-with=\"gshank-cratesio\"".into(),
+                vendor.display().to_string(),
             ];
-            step("advisories-copy", Who::Fetch, run(cp, &d.mirrors), 120, &mut say)?;
-            // The advisories the owner accepted for this project: root's file beside the policy,
-            // which only root may write (a missing file means none).
-            let file = advisories_file(Path::new(&policy), project);
-            let accepted = match std::fs::symlink_metadata(&file) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => bail!("accepted advisories: cannot read {}: {e}", file.display()),
-                Ok(m) => {
-                    use std::os::unix::fs::MetadataExt;
-                    let dir = std::fs::symlink_metadata(file.parent().unwrap_or(Path::new("/")))?;
-                    if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 || !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
-                        bail!("accepted advisories: {} and its folder must be root's, writable only by root", file.display());
+            // The repo's .cargo is moved aside for the duration of each fetch step's cargo
+            // command (RunShielded): with the network on, its proxies, source replacement
+            // and rustc wrappers would steer the fetch, while the no-network build and test
+            // steps still read it as before (the command restores it when it finishes).
+            step("vendor", Who::Fetch, Action::RunShielded { argv: vend, cwd: src.clone(), aside: export_dir.join(".cargo-hidden") }, 900, &mut say)?;
+            // A project with no dependencies vendors nothing, and cargo makes no folder.
+            if std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.is_dir()) {
+                // `cargo vendor` copies a link in a crate's source as a plain file holding what it
+                // points at, with its mode: a link to a file only gshank-fetch may read (a repo key)
+                // would become readable by the build below. No crate's extracted source may hold one.
+                step("vendor-links", Who::Fetch, run(vendor_links_argv(&d.cargo_home.join("registry/src")), &d.mirrors), 300, &mut say)?;
+                step("vendor-modes", Who::Fetch, run(vendor_modes_argv(&vendor), &d.mirrors), 120, &mut say)?;
+            }
+            // The dependency graph, with the same vendored source as the build (crates.io
+            // crates appear in the server's vendor folder, so their manifests pass): every
+            // package's manifest must lie in the exported source or that vendor folder. A
+            // [patch] or path dependency anywhere else would make the release build and
+            // ship code from anywhere the build users can read. (`cargo vendor` above has
+            // already parsed such manifests, read-only; nothing of theirs has run.)
+            let meta = vec![cargo.clone(), "metadata".into(), "--format-version".into(), "1".into(), "--frozen".into(), "--offline".into()]
+                .into_iter()
+                .chain(vendored_cfg(&vendor))
+                .collect();
+            step("dependencies", Who::Fetch, Action::Metadata { argv: meta, cwd: src.clone(), aside: export_dir.join(".cargo-hidden") }, 600, &mut say)?;
+            check_manifest_paths(&read_untrusted(&done("dependencies").join("metadata.json"), 16 * 1024 * 1024)?, &src, &vendor, None).with_context(|| "dependencies")?;
+            // 3b. cargo deny: known security advisories, banned crates, and crates from anywhere
+            //     but crates.io. The database is fetched with network as gshank-fetch (it never
+            //     reads the repo's dependencies); the check runs offline as gshank-build, with the
+            //     owner's policy, never the repo's.
+            if let Some((deny, policy)) = &d.deny {
+                let deny = deny.display().to_string();
+                let policy = policy.display().to_string();
+                let common = |manifest: &Path, extra: &[&str]| -> Vec<String> {
+                    let mut v: Vec<String> =
+                        vec![deny.clone(), "-L".into(), "error".into(), "--color".into(), "never".into(), "--manifest-path".into(), manifest.display().to_string()];
+                    v.extend(extra.iter().map(|s| s.to_string()));
+                    v
+                };
+                let fetch_db = common(&deny_stub(&d.cargo_home).join("Cargo.toml"), &["--config", &policy, "fetch", "db"]);
+                // When the database was last refreshed is kept by the server, in a folder neither
+                // build user can reach: a failed refresh rewrites the database's own FETCH_HEAD, so
+                // cargo deny's own age check can't be relied on then.
+                let marker = d.artifacts.join(".advisories-refreshed");
+                if step("advisories", Who::Fetch, Action::FetchDb { argv: fetch_db }, 300, &mut say).is_ok() {
+                    // A fresh file renamed into place, whoever owned the old one.
+                    let tmp = d.artifacts.join(".advisories-refreshed.tmp");
+                    let _ = std::fs::remove_file(&tmp);
+                    std::fs::write(&tmp, b"")
+                        .and_then(|()| std::fs::rename(&tmp, &marker))
+                        .with_context(|| format!("cannot record the advisory refresh in {}", marker.display()))?;
+                } else {
+                    let age = std::fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                    match age {
+                        Some(a) if a <= ADVISORIES_MAX_AGE => {
+                            say(&format!("advisories: couldn't refresh the database; checking against the one from {} h ago", a.as_secs() / 3600))
+                        }
+                        Some(a) => bail!(
+                            "cargo deny: the advisory database couldn't be refreshed, and the last good one is {} days old (limit {})",
+                            a.as_secs() / 86400,
+                            ADVISORIES_MAX_AGE.as_secs() / 86400
+                        ),
+                        None => bail!("cargo deny: the advisory database couldn't be fetched, and there has never been a good one"),
                     }
-                    let (y, mo, da, ..) = gshank_core::time::civil(gshank_core::time::now_ms() / 1000);
-                    let text = read_untrusted(&file, 64 * 1024)?;
-                    parse_accepted(&String::from_utf8_lossy(&text), &format!("{y:04}-{mo:02}-{da:02}"))?
                 }
-            };
-            for a in &accepted {
-                say(&format!("advisories: accepted by the owner until {}: {} ({})", a.review_by, a.id, a.reason));
-            }
-            // Every workspace member, not just the root package: a member is built too. With
-            // accepted advisories, warnings too, so one no longer met shows as stale.
-            let mut check = common(&src.join("Cargo.toml"), &["--frozen", "--workspace", "--config", &policy, "check", "--hide-inclusion-graph", "advisories", "bans", "sources"]);
-            if !accepted.is_empty() {
-                check[2] = "warn".into();
-            }
-            let ignore = accepted.iter().map(|a| a.id.clone()).collect();
-            let action = Action::Deny { argv: check, cwd: src.clone(), vendor: vendor.clone(), db, ignore };
-            if let Err(e) = step("deny", Who::Build, action, 600, &mut |_| {}) {
-                let log = read_untrusted(&done("deny").join("log"), 1 << 20).unwrap_or_default();
-                let summary = deny_summary(&String::from_utf8_lossy(&log));
-                bail!("cargo deny refused this release:\n{}", if summary.is_empty() { format!("{e:#}") } else { summary });
-            }
-            if !accepted.is_empty() {
-                let log = read_untrusted(&done("deny").join("log"), 1 << 20).unwrap_or_default();
-                for id in stale_advisories(&String::from_utf8_lossy(&log)) {
-                    say(&format!("advisories: {id} is accepted but no longer in this build: stale, remove its line"));
+                let db = export_dir.join("advisory-dbs");
+                let cp = vec![
+                    "cp".into(),
+                    "-R".into(),
+                    "--no-dereference".into(),
+                    "--preserve=timestamps".into(),
+                    d.cargo_home.join("advisory-dbs").display().to_string(),
+                    db.display().to_string(),
+                ];
+                step("advisories-copy", Who::Fetch, run(cp, &d.mirrors), 120, &mut say)?;
+                // The advisories the owner accepted for this project: root's file beside the policy,
+                // which only root may write (a missing file means none).
+                let file = advisories_file(Path::new(&policy), project);
+                let accepted = match std::fs::symlink_metadata(&file) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => bail!("accepted advisories: cannot read {}: {e}", file.display()),
+                    Ok(m) => {
+                        use std::os::unix::fs::MetadataExt;
+                        let dir = std::fs::symlink_metadata(file.parent().unwrap_or(Path::new("/")))?;
+                        if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 || !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+                            bail!("accepted advisories: {} and its folder must be root's, writable only by root", file.display());
+                        }
+                        let (y, mo, da, ..) = gshank_core::time::civil(gshank_core::time::now_ms() / 1000);
+                        let text = read_untrusted(&file, 64 * 1024)?;
+                        parse_accepted(&String::from_utf8_lossy(&text), &format!("{y:04}-{mo:02}-{da:02}"))?
+                    }
+                };
+                for a in &accepted {
+                    say(&format!("advisories: accepted by the owner until {}: {} ({})", a.review_by, a.id, a.reason));
                 }
+                // Every workspace member, not just the root package: a member is built too. With
+                // accepted advisories, warnings too, so one no longer met shows as stale.
+                let mut check =
+                    common(&src.join("Cargo.toml"), &["--frozen", "--workspace", "--config", &policy, "check", "--hide-inclusion-graph", "advisories", "bans", "sources"]);
+                if !accepted.is_empty() {
+                    check[2] = "warn".into();
+                }
+                let ignore = accepted.iter().map(|a| a.id.clone()).collect();
+                let action = Action::Deny { argv: check, cwd: src.clone(), vendor: vendor.clone(), db, ignore };
+                if let Err(e) = step("deny", Who::Build, action, 600, &mut |_| {}) {
+                    let log = read_untrusted(&done("deny").join("log"), 1 << 20).unwrap_or_default();
+                    let summary = deny_summary(&String::from_utf8_lossy(&log));
+                    bail!("cargo deny refused this release:\n{}", if summary.is_empty() { format!("{e:#}") } else { summary });
+                }
+                if !accepted.is_empty() {
+                    let log = read_untrusted(&done("deny").join("log"), 1 << 20).unwrap_or_default();
+                    for id in stale_advisories(&String::from_utf8_lossy(&log)) {
+                        say(&format!("advisories: {id} is accepted but no longer in this build: stale, remove its line"));
+                    }
+                }
+                say("deny (gshank-build, no network): advisories, bans and sources ok");
             }
-            say("deny (gshank-build, no network): advisories, bans and sources ok");
         }
         // 4. Build (no network) from the vendored crates, with paths remapped so the same
         //    commit gives the same bytes whatever the build's folder.
@@ -2846,7 +3739,10 @@ pub fn release_build(
         // aarch64-unknown-linux-gnu.2.36`, with CARGO the toolchain's cargo and PATH also
         // holding zig's folder, the way the existing env keeps the toolchain ahead.
         let build = build_argv(&release_target, &cargo, d.zigbuild.as_deref(), &vendor, &target);
-        let mut build_extra: Vec<(&str, &str)> = vec![("CARGO_ENCODED_RUSTFLAGS", &remap), ("GSHANK_RELEASE", release), ("GSHANK_COMMIT", commit)];
+        // The compile step runs at the house cap; the tests run at the project's own setting.
+        let build_jobs = MAX_JOBS.to_string();
+        let mut build_extra: Vec<(&str, &str)> =
+            vec![("CARGO_ENCODED_RUSTFLAGS", &remap), ("GSHANK_RELEASE", release), ("GSHANK_COMMIT", commit), ("CARGO_BUILD_JOBS", &build_jobs)];
         // The cross build's PATH puts zig's folder ahead of the usual one; CARGO is the
         // toolchain's cargo, so cargo-zigbuild drives the pinned toolchain.
         let cross_path = if cross {
@@ -2878,10 +3774,19 @@ pub fn release_build(
                     gunzip: None,
                 };
                 step_env(&format!("download-{i}"), Who::Fetch, action, 300, &[], &mut say)?;
-                // The server checks the file itself, as for the fetches after a build.
-                let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(&dest).with_context(|| format!("download {} is missing", e.to))?;
-                if !f.metadata()?.is_file() || crate::backup::sha256_file(&dest)? != e.sha256 {
-                    bail!("download {} is not a plain file with its pinned sha256", e.to);
+                // The server checks the file itself, as for the fetches after a build. Not in
+                // root's replay (crate::line): the file is live, not root's copy, and a failed
+                // check here ended the real build before its package step, so the replay would
+                // differ anyway.
+                if !r.replays() {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(O_NOFOLLOW | O_NONBLOCK | libc::O_NOCTTY)
+                        .open(&dest)
+                        .with_context(|| format!("download {} is missing", e.to))?;
+                    if !f.metadata()?.is_file() || crate::backup::sha256_file(&dest)? != e.sha256 {
+                        bail!("download {} is not a plain file with its pinned sha256", e.to);
+                    }
                 }
             }
             let copy = vec![
@@ -2933,6 +3838,7 @@ pub fn release_build(
                 ("CARGO_NET_OFFLINE", "true"),
                 ("GSHANK_RELEASE", release),
                 ("GSHANK_COMMIT", commit),
+                ("CARGO_BUILD_JOBS", &build_jobs),
             ];
             // A program given as a path runs from the copy, never from the PATH.
             let argv = |a: &[String]| -> Vec<String> {
@@ -2946,13 +3852,37 @@ pub fn release_build(
                 step_env("test", Who::Build, run(argv(&spec_release.test), &wsrc), 1800, &env, &mut say)?;
             }
             step_env("build", Who::Build, run(argv(&spec_release.build), &wsrc), 3600, &env, &mut say)?;
+        } else if kit {
+            // Each check in a writable copy, as gshank-build with no network; the release is
+            // packed from the untouched export, so a check can't change what ships.
+            if !spec.checks.is_empty() {
+                let copy = vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "mkdir -p -- \"$1\" && cp -R --no-preserve=ownership -- \"$2\" \"$3\"".into(),
+                    "sh".into(),
+                    out_dir.display().to_string(),
+                    src.display().to_string(),
+                    wsrc.display().to_string(),
+                ];
+                step("copy", Who::Build, run(copy, &work), 600, &mut say)?;
+            }
+            for (i, c) in spec.checks.iter().enumerate() {
+                let mut env: Vec<(&str, &str)> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                env.extend([("PATH", "/usr/local/bin:/usr/bin:/bin"), ("GSHANK_RELEASE", release), ("GSHANK_COMMIT", commit)]);
+                step_env(&format!("check-{i}"), Who::Build, run(vec!["sh".into(), "-c".into(), c.run.clone()], &wsrc), c.timeout, &env, &mut say)?;
+            }
         } else {
             step_env("build", Who::Build, run(build, &src), 3600, &build_extra, &mut say)?;
         }
         // The toolchain's own version string, so a later rebuild can use the same one. It
         // runs before the tests, so a timed-out test run does not leave it unwritten.
-        step("toolchain", Who::Build, run(vec![rustc.clone(), "-vV".into()], &work), 60, &mut say)?;
-        let toolchain = String::from_utf8_lossy(&read_untrusted(&done("toolchain").join("log"), 4096)?).into_owned();
+        let toolchain = if kit {
+            String::new()
+        } else {
+            step("toolchain", Who::Build, run(vec![rustc.clone(), "-vV".into()], &work), 60, &mut say)?;
+            String::from_utf8_lossy(&read_untrusted(&done("toolchain").join("log"), 4096)?).into_owned()
+        };
         // 4b. Fetch the third-party files the release pins (deploy-model §2 "Fetched"),
         //     only now that the build is done: the build and its scripts never read a
         //     downloaded file, because it doesn't exist until here. Each lands in the fetch
@@ -2993,40 +3923,46 @@ pub fn release_build(
             // non-blocking: a FIFO planted where the file should be must never hang a build.
             let f = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK | libc::O_NOCTTY)
                 .open(&dest)
                 .with_context(|| format!("downloaded file for {} is missing or not a plain file", e.to))?;
             let m = f.metadata()?;
             if !m.is_file() {
                 bail!("downloaded file for {} is missing or not a plain file", e.to);
             }
-            // Then the server verifies the signature itself, with a key from its own
-            // settings: gpgv against the keyring (never the repo's), and the signed file's
-            // entry for this file must be exactly the release's pinned sha256. Only then
-            // does the record say it was signed-checked.
-            let signed_by = e
-                .signed_by
-                .as_ref()
-                .map(|k| -> Result<String> {
-                    let key = &d.fetch_keys[k];
-                    crate::signed::verify_signature(key, &fetch_aux(&dest, ".sig"), &fetch_aux(&dest, ".checksums"))
-                        .with_context(|| format!("{}: the upstream signature is not valid with the server's key {k}", e.to))?;
-                    let chk = std::fs::read(fetch_aux(&dest, ".checksums")).with_context(|| format!("{}: the downloaded checksums file is unreadable", e.to))?;
-                    // The name the checksums file uses is the last part of the file's url.
-                    let name = e.url.rsplit('/').next().unwrap_or(&e.url);
-                    let found = crate::signed::checksum_hash(&String::from_utf8_lossy(&chk), name)
-                        .with_context(|| format!("{}: the signed checksums file has no single entry for its own name {name}", e.to))?;
-                    if found != e.sha256 {
-                        bail!(
-                            "{}: the signed checksums file gives {found} for its file, but the release pins {}; a pinned hash that upstream does not sign is refused",
-                            e.to,
-                            e.sha256
-                        );
-                    }
-                    say(&format!("{}: upstream signature checked with key {k}", e.to));
-                    Ok(k.clone())
-                })
-                .transpose()?;
+            // Root's replay (crate::line) runs no gpgv and reads no checksums file: they are live,
+            // not root's copies. So root's line does not attest the upstream signature (only the
+            // server checks it); the pinned sha256 the fetch job enforces still holds.
+            let signed_by = if r.replays() {
+                e.signed_by.clone()
+            } else {
+                // Then the server verifies the signature itself, with a key from its own
+                // settings: gpgv against the keyring (never the repo's), and the signed file's
+                // entry for this file must be exactly the release's pinned sha256. Only then
+                // does the record say it was signed-checked.
+                e.signed_by
+                    .as_ref()
+                    .map(|k| -> Result<String> {
+                        let key = &d.fetch_keys[k];
+                        crate::signed::verify_signature(key, &fetch_aux(&dest, ".sig"), &fetch_aux(&dest, ".checksums"))
+                            .with_context(|| format!("{}: the upstream signature is not valid with the server's key {k}", e.to))?;
+                        let chk = std::fs::read(fetch_aux(&dest, ".checksums")).with_context(|| format!("{}: the downloaded checksums file is unreadable", e.to))?;
+                        // The name the checksums file uses is the last part of the file's url.
+                        let name = e.url.rsplit('/').next().unwrap_or(&e.url);
+                        let found = crate::signed::checksum_hash(&String::from_utf8_lossy(&chk), name)
+                            .with_context(|| format!("{}: the signed checksums file has no single entry for its own name {name}", e.to))?;
+                        if found != e.sha256 {
+                            bail!(
+                                "{}: the signed checksums file gives {found} for its file, but the release pins {}; a pinned hash that upstream does not sign is refused",
+                                e.to,
+                                e.sha256
+                            );
+                        }
+                        say(&format!("{}: upstream signature checked with key {k}", e.to));
+                        Ok(k.clone())
+                    })
+                    .transpose()?
+            };
             // The record names the file that ships: the unpacked one, for a gzip download.
             let (sha256, packed_sha256) = match &e.gunzip_sha256 {
                 Some(u) => (u.clone(), Some(e.sha256.clone())),
@@ -3153,7 +4089,20 @@ pub fn release_build(
             }
             Ok(())
         };
-        if win {
+        // The project's own check steps as this build ran them (docs/cedar-releases.md §1).
+        let mut checks: Option<Vec<CheckRun>> = None;
+        if kit {
+            publish()?;
+            // A kit's `run` steps ran before packing (any failure stopped the build); the rest
+            // have no Rust to run on.
+            checks = Some(
+                spec.steps
+                    .iter()
+                    .map(|st| check_run(&st.kind.label(), if matches!(st.kind, gshank_core::StepKind::Run(_)) { "passed" } else { "not run: no Cargo.toml" }))
+                    .collect(),
+            );
+            say(if spec.checks.is_empty() { "no checks: the release has no Cargo.toml and no run steps" } else { "checks passed before packing (the release's own run steps)" });
+        } else if win {
             // A Windows release's tests ran before its build, by its own `test` command.
             publish()?;
             say(if spec_release.test.is_empty() { "no tests: the release names no test command" } else { "tests ran before the build (the release's own test command)" });
@@ -3171,8 +4120,9 @@ pub fn release_build(
             ]
             .join("\u{1f}");
             let mut test_argv = vec![cargo.clone(), "test".into(), "--release".into(), "--locked".into(), "--offline".into(), "--workspace".into()];
-            test_argv.extend(vendored_cfg);
+            test_argv.extend(vendored_cfg.iter().cloned());
             test_argv.extend(target_cfg(&test_target));
+            test_argv.extend(runner_cfg());
             // The checked downloads, for tests that need them: copies in the build's
             // work/ (the test step can't see an earlier step's folder), made after the artifact
             // was staged, so nothing the build or the tests do to them can reach the release.
@@ -3192,7 +4142,7 @@ pub fn release_build(
             if !fetch.is_empty() {
                 test_env.push(("GSHANK_FETCH_DIR", &fetch_dir_s));
             }
-            let r = step_env("test", Who::Build, run(test_argv, &src), test.minutes as u64 * 60, &test_env, &mut say);
+            let r = step_env("test", Who::Build, run(test_argv.clone(), &src), test.minutes as u64 * 60, &test_env, &mut say);
             if let Err(e) = r {
                 // "Timed out" is the runner's verdict (run_job's own error for Direct, the
                 // unit's SERVICE_RESULT for systemd): a line the repo wrote in the log can't
@@ -3219,12 +4169,231 @@ pub fn release_build(
             // atomically replaces whatever is already at that name.
             publish()?;
             say("test (gshank-build, no network): passed");
+            // The test list at this commit, for root's build line: the same cargo, flags and
+            // target folder as the tests, so nothing is built again. A hint, not proof (the
+            // project's own code prints it); a failure leaves the line without one.
+            let mut list_argv = test_argv.clone();
+            list_argv.extend(["--".to_string(), "--list".to_string()]);
+            if step_env("test-list", Who::Build, run(list_argv, &src), 600, &test_env, &mut say).is_err() {
+                say("test-list: no list (the line goes without one)");
+            }
+            // The project's own check steps, now that what ships is stored: in a writable copy
+            // of the tree, as gshank-build with no network. A failure doesn't fail the build: it
+            // is recorded, and makes the release ask (docs/cedar-releases.md §1).
+            let wcheck = out_dir.join("own");
+            let own_target = out_dir.join("own-target");
+            let own_home = out_dir.join("own-cargo-home");
+            // The project's own cargo deny: its own CARGO_HOME, which Action::Deny makes.
+            let own_deny_home = out_dir.join("own-deny-home");
+            // This build's copy of the advisory database: there only when root's deny ran.
+            let own_db = export_dir.join("advisory-dbs");
+            let refusals = own_step_refusals(&spec.steps);
+            let runnable = refusals.iter().any(Option::is_none);
+            // Fresh each time (the repo's tests ran in this folder first and could have left
+            // any of them), with the vendored crates in CARGO_HOME's config, so a `run` step's
+            // own cargo works offline too.
+            let copied = !runnable
+                || {
+                    let mut cfg = String::from("[net]\noffline = true\n");
+                    if std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.is_dir()) {
+                        cfg.push_str(&format!("[source.crates-io]\nreplace-with = \"gshank-vendored\"\n[source.gshank-vendored]\ndirectory = \"{}\"\n", vendor.display()));
+                    }
+                    let copy = vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "rm -rf -- \"$3\" \"$4\" \"$5\" \"$7\" && mkdir -p -- \"$1\" \"$5\" && cp -R --no-preserve=ownership -- \"$2\" \"$3\" && printf '%s' \"$6\" > \"$5/config.toml\""
+                        .into(),
+                    "sh".into(),
+                    out_dir.display().to_string(),
+                    src.display().to_string(),
+                    wcheck.display().to_string(),
+                    own_target.display().to_string(),
+                    own_home.display().to_string(),
+                    cfg,
+                    own_deny_home.display().to_string(),
+                ];
+                    step("own-copy", Who::Build, run(copy, &work), 600, &mut say).is_ok()
+                };
+            let own_home_s = own_home.display().to_string();
+            let own_deny_home_s = own_deny_home.display().to_string();
+            let mut runs = vec![];
+            for (i, (st, refused)) in spec.steps.iter().zip(&refusals).enumerate() {
+                use gshank_core::StepKind;
+                let label = st.kind.label();
+                if let Some(why) = refused {
+                    runs.push(check_run(&label, &format!("not run: {why}")));
+                    continue;
+                }
+                let cargo_run = |sub: &str, dir: &Path| {
+                    let mut a = vec![cargo.clone(), sub.to_string(), "--locked".to_string(), "--offline".to_string()];
+                    if sub == "test" {
+                        a.push("--workspace".into());
+                    }
+                    a.extend(vendored_cfg.iter().cloned());
+                    a.extend(target_cfg(dir));
+                    if sub == "test" {
+                        a.extend(runner_cfg());
+                    }
+                    a.extend(st.args.iter().cloned());
+                    a
+                };
+                // An `[alias]` in the project's cargo config that names this step's subcommand
+                // would run something else under its name.
+                let sub = match &st.kind {
+                    StepKind::Cargo(sub) => Some(sub.as_str()),
+                    StepKind::Test(_) if st.args.is_empty() => Some("test"),
+                    _ => None,
+                };
+                if let Some(sub) = sub
+                    && spec.aliased.iter().any(|a| a == sub)
+                {
+                    runs.push(check_run(&label, &format!("not run: the project's .cargo config gives cargo {sub} an alias")));
+                    continue;
+                }
+                // The project's own deny.toml and nextest args, offline, as gshank-build.
+                let mut action = None;
+                let mut nextest_env = false;
+                let (name, argv) = match &st.kind {
+                    StepKind::Deny => {
+                        let Some((deny, _)) = &d.deny else {
+                            runs.push(check_run(&label, "not run: this build host has no cargo deny"));
+                            continue;
+                        };
+                        // Without its own policy, cargo deny would check against its lax defaults.
+                        if !spec.deny_policy {
+                            runs.push(check_run(&label, "not run: the project has no deny.toml"));
+                            continue;
+                        }
+                        // The project's deny.toml (cargo deny's own default place) in the export,
+                        // which no check step can write, every workspace member, with the advisory
+                        // database this build's root check used: copied in, never fetched.
+                        let argv = vec![
+                            deny.display().to_string(),
+                            "-L".into(),
+                            "error".into(),
+                            "--color".into(),
+                            "never".into(),
+                            "--manifest-path".into(),
+                            src.join("Cargo.toml").display().to_string(),
+                            "--frozen".into(),
+                            "--workspace".into(),
+                            "check".into(),
+                        ];
+                        action = Some(Action::Deny { argv: argv.clone(), cwd: src.clone(), vendor: vendor.clone(), db: own_db.clone(), ignore: vec![] });
+                        (format!("own-{i}"), argv)
+                    }
+                    StepKind::Test(_) if !st.args.is_empty() => {
+                        let Some(nextest) = &d.nextest else {
+                            runs.push(check_run(&label, "not run: this build host has no cargo-nextest to take its args"));
+                            continue;
+                        };
+                        let mut a = vec![
+                            nextest.display().to_string(),
+                            "nextest".into(),
+                            "run".into(),
+                            "--locked".into(),
+                            "--offline".into(),
+                            "--workspace".into(),
+                            "--no-tests=fail".into(),
+                        ];
+                        a.extend(vendored_cfg.iter().cloned());
+                        a.extend(target_cfg(&own_target));
+                        a.extend(runner_cfg());
+                        a.extend(st.args.iter().cloned());
+                        nextest_env = true;
+                        (format!("own-build-{i}"), a)
+                    }
+                    StepKind::Test(_) if st.env.is_empty() => {
+                        runs.push(check_run(&label, "covered: the release's own cargo test --release --workspace (a release build, not debug)"));
+                        continue;
+                    }
+                    StepKind::Cargo(sub) if sub == "build" && st.args.is_empty() && st.env.is_empty() => {
+                        runs.push(check_run(&label, "covered: the release's own build (a release build, not debug)"));
+                        continue;
+                    }
+                    StepKind::Test(_) => (format!("own-build-{i}"), cargo_run("test", &own_target)),
+                    StepKind::Cargo(sub) => (format!("own-build-{i}"), cargo_run(sub, &own_target)),
+                    StepKind::Fmt => (format!("own-{i}"), vec![cargo.clone(), "fmt".into(), "--all".into(), "--check".into()]),
+                    StepKind::Run(cmd) => (format!("own-{i}"), [vec!["sh".to_string(), "-c".to_string(), cmd.clone()], st.args.clone()].concat()),
+                };
+                if !copied {
+                    runs.push(check_run(&label, "not run: the tree couldn't be copied for it"));
+                    continue;
+                }
+                let mut env: Vec<(&str, &str)> = st.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                env.extend([
+                    ("GSHANK_RELEASE", release),
+                    ("GSHANK_COMMIT", commit),
+                    ("CARGO_BUILD_JOBS", jobs_s.as_str()),
+                    ("TZ", test.tz.as_str()),
+                    ("CARGO_HOME", if action.is_some() { own_deny_home_s.as_str() } else { own_home_s.as_str() }),
+                ]);
+                if nextest_env {
+                    env.push(("NEXTEST_TEST_THREADS", jobs_s.as_str()));
+                }
+                let action = action.unwrap_or_else(|| run(argv, &wcheck));
+                let result = match step_env(&name, Who::Build, action, st.timeout_s, &env, &mut say) {
+                    Ok(_) => "passed".to_string(),
+                    Err(e) if e.downcast_ref::<Timeout>().is_some() => "timed out".to_string(),
+                    Err(e) if e.downcast_ref::<NoLease>().is_some() || e.downcast_ref::<NotStarted>().is_some() => {
+                        format!("not run: {}", format!("{e:#}").lines().next().unwrap_or_default())
+                    }
+                    Err(_) => "failed".to_string(),
+                };
+                let r = check_run(&label, &result);
+                say(&format!("{name}: {}: {}", r.step, r.result));
+                runs.push(r);
+            }
+            if !runs.is_empty() {
+                let ok = runs.iter().filter(|c| c.result == "passed" || c.result.starts_with("covered: ")).count();
+                say(&format!("the project's check steps: {ok} of {} passed or covered", runs.len()));
+            }
+            checks = Some(runs);
         }
         let stored = std::fs::read(d.artifacts.join(format!("{}.tar.zst", fingerprint.trim_start_matches("blake3:")))).context("cannot read the stored artifact back")?;
         let (sha256, files) = crate::package::hashes(&stored)?;
-        Ok(Built { artifact: fingerprint, glibc, toolchain: toolchain.trim().to_string(), migrations: spec.migrations, notes: spec.notes, fetch, sha256: Some(sha256), files })
+        Ok(Built {
+            artifact: fingerprint,
+            glibc,
+            toolchain: toolchain.trim().to_string(),
+            migrations: spec.migrations,
+            notes: spec.notes,
+            fetch,
+            sha256: Some(sha256),
+            files,
+            check_fp: spec.check_fp,
+            // Too many steps: one record, so the list stays small.
+            checks: checks.map(|c| if spec.steps.len() > OWN_STEPS_MAX { vec![check_run("the check steps", &format!("not run: over {OWN_STEPS_MAX} of them"))] } else { c }),
+            line: None,
+            line_sig: None,
+        })
     })();
 
+    // Root's line, while root's copies and the build's folders are all still there.
+    let mut result = result;
+    if result.is_ok() && !r.replays() {
+        let req = crate::line::LineRequest {
+            build: build_id,
+            project: project.to_string(),
+            commit: commit.to_string(),
+            release: release.to_string(),
+            test_minutes: test.minutes,
+            test_jobs: test.jobs,
+            test_tz: test.tz.clone(),
+            bases: bases.to_vec(),
+        };
+        match r.sign(d, &tag, &req) {
+            Ok(Some(signed)) => {
+                say(&signed.said);
+                if let Ok(b) = &mut result {
+                    b.line = Some(signed.line);
+                    b.line_sig = Some(signed.sig);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => say(&format!("no build line: {e:#}")),
+        }
+    }
     // Always clean up, each user its own files.
     clean_tag(r, d, &tag);
     result
@@ -3240,8 +4409,19 @@ pub fn sweep_builds(r: &dyn Runner, d: &Dirs, which: impl Fn(&str) -> bool) {
         if !which(&tag) || plain_name("tag", &tag).is_err() || !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        // Its operation ended and cleaning it was already tried: what is left there failed to
+        // clean, and trying again before every build costs a job each time (34 such tags made
+        // each release build wait about 15 minutes, 31 Dec). prune tries it again when old.
+        if std::fs::symlink_metadata(d.job(&tag)).is_err() && clean_tried(d, &tag) {
+            continue;
+        }
         sweep_tag(r, d, &tag);
     }
+}
+
+/// Whether a clean step of `tag` has already run (its folder under `steps/<tag>`).
+fn clean_tried(d: &Dirs, tag: &str) -> bool {
+    std::fs::read_dir(d.steps.join(tag)).is_ok_and(|es| es.flatten().any(|e| e.file_name().to_string_lossy().starts_with("clean-")))
 }
 
 fn sweep_tag(r: &dyn Runner, d: &Dirs, tag: &str) {
@@ -3254,7 +4434,7 @@ fn sweep_tag(r: &dyn Runner, d: &Dirs, tag: &str) {
             return;
         }
         let stale = d.step(tag, &format!("stale-{}", nonce().unwrap_or_default()));
-        if let Err(e) = open_tag(r, d, tag).and_then(|()| Ok(rename_new(&job, &stale)?)) {
+        if let Err(e) = open_tag(d, tag).and_then(|()| Ok(rename_new(&job, &stale)?)) {
             eprintln!("gshank: cannot move {} aside: {e:#}", job.display());
             return;
         }

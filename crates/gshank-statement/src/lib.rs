@@ -505,6 +505,232 @@ pub fn script_path_ok(p: &str) -> bool {
         && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('-') && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
 }
 
+/// Root's build line (docs/cedar-signer-receiver.md §1b): what root's signer on the build host
+/// derived for one release build, from root's own copies of what each step ran and left. Signed
+/// by the build-line key (ed25519) in a unit of its own; the signature travels beside the text.
+///
+/// ```text
+/// greenshank-build-line/1
+/// key=<16 hex>                     the build-line key's id: sha256 of its public key, first 16 hex
+/// project=shop
+/// build=412
+/// tag=412-<12 hex>                 the operation's folder name on the build host
+/// release=v39
+/// commit=<40 or 64 hex>
+/// on_main=yes | no
+/// main_gen=<n> | none              the commit's first-parent count, when it is on main's first-parent chain
+/// artifact=blake3:<64 hex>
+/// jobs=sha256:<64 hex>             of every step's job.json as root kept it, in order
+/// checks=sha256:<64 hex>           of the checks as JSON (beside the line)
+/// checks_ok=yes | no               every check passed or covered
+/// check_fp=<64 hex> | none
+/// tests=sha256:<64 hex> | none     the test list at the commit (a project-written hint)
+/// envs=<0-32>
+/// base=<env>:<L | none>:<yes | no | none>:<diff>:<notes>:<subjects>:<tests at L>:<L's build | none>
+/// ```
+///
+/// One `base=` line per env, by env name, each hash 64 lowercase hex or `none`: L is the last
+/// release the approver let out there, `yes` that L is an ancestor of the commit, and the diff,
+/// notes (whole messages) and subjects of L..commit as the fetch step made them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildLine {
+    pub key: String,
+    pub project: String,
+    pub build: u64,
+    pub tag: String,
+    pub release: String,
+    pub commit: String,
+    pub on_main: bool,
+    pub main_gen: Option<u64>,
+    pub artifact: String,
+    pub jobs: String,
+    pub checks: String,
+    pub checks_ok: bool,
+    pub check_fp: Option<String>,
+    pub tests: Option<String>,
+    pub bases: Vec<LineBase>,
+}
+
+/// One env's entry in a [`BuildLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineBase {
+    pub env: String,
+    pub base: Option<String>,
+    pub ancestor: Option<bool>,
+    pub diff: Option<String>,
+    pub notes: Option<String>,
+    pub subjects: Option<String>,
+    pub tests_base: Option<String>,
+    /// The server's build of L that the test list at L was looked for under: given with L only.
+    pub base_build: Option<u64>,
+}
+
+/// At most this many envs on one line.
+pub const MAX_LINE_ENVS: usize = 32;
+/// The longest build line accepted.
+pub const MAX_LINE_LEN: usize = 16 * 1024;
+
+impl BuildLine {
+    pub const HEADER: &'static str = "greenshank-build-line/1";
+
+    pub fn to_text(&self) -> String {
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "none".into());
+        let mut s = format!(
+            "{}\nkey={}\nproject={}\nbuild={}\ntag={}\nrelease={}\ncommit={}\non_main={}\nmain_gen={}\nartifact={}\njobs={}\nchecks={}\nchecks_ok={}\ncheck_fp={}\ntests={}\nenvs={}\n",
+            Self::HEADER,
+            self.key,
+            self.project,
+            self.build,
+            self.tag,
+            self.release,
+            self.commit,
+            yn(self.on_main),
+            self.main_gen.map_or_else(|| "none".to_string(), |g| g.to_string()),
+            self.artifact,
+            self.jobs,
+            self.checks,
+            yn(self.checks_ok),
+            opt(&self.check_fp),
+            opt(&self.tests),
+            self.bases.len()
+        );
+        for b in &self.bases {
+            s.push_str(&format!(
+                "base={}:{}:{}:{}:{}:{}:{}:{}\n",
+                b.env,
+                opt(&b.base),
+                b.ancestor.map_or("none", yn),
+                opt(&b.diff),
+                opt(&b.notes),
+                opt(&b.subjects),
+                opt(&b.tests_base),
+                b.base_build.map_or_else(|| "none".to_string(), |n| n.to_string())
+            ));
+        }
+        s
+    }
+
+    /// Parse exactly one canonical build line: every line in order, each value its own pattern,
+    /// and re-serialising gives back the same bytes.
+    pub fn parse(text: &str) -> Result<BuildLine, Error> {
+        if text.len() > MAX_LINE_LEN || !text.is_ascii() || text.contains('\r') {
+            return err("a build line must be ASCII, without carriage returns, at most 16 KiB");
+        }
+        let Some(body) = text.strip_suffix('\n') else {
+            return err("a build line must end with a newline");
+        };
+        let mut lines = body.split('\n');
+        if lines.next() != Some(Self::HEADER) {
+            return err(format!("a build line starts with {}", Self::HEADER));
+        }
+        let mut r = Reader { lines, n: 1 };
+        let key = r.raw("key")?;
+        if key.len() != 16 || !is_lower_hex(key) {
+            return err("key must be 16 lowercase hex characters");
+        }
+        let key = key.to_string();
+        let project = r.name("project")?;
+        let build = r.seq("build")?;
+        let tag = r.raw("tag")?.to_string();
+        let ok_tag = tag.split_once('-').is_some_and(|(n, h)| n == build.to_string() && h.len() == 12 && is_lower_hex(h));
+        if !ok_tag {
+            return err("tag must be the build number, '-' and 12 lowercase hex characters");
+        }
+        let release = r.release("release")?;
+        let commit = r.commit("commit")?;
+        let on_main = r.yes_no("on_main")?;
+        let main_gen = match r.raw("main_gen")? {
+            "none" => None,
+            v if !v.is_empty() && v.len() <= 19 && v.bytes().all(|b| b.is_ascii_digit()) && !v.starts_with('0') => {
+                Some(v.parse().map_err(|_| Error("main_gen is too large".into()))?)
+            }
+            _ => return err("main_gen must be a positive whole number or none"),
+        };
+        let artifact = r.hash("artifact")?;
+        let jobs = r.sha256("jobs")?;
+        let checks = r.sha256("checks")?;
+        let checks_ok = r.yes_no("checks_ok")?;
+        let check_fp = match r.raw("check_fp")? {
+            "none" => None,
+            v if v.len() == 64 && is_lower_hex(v) => Some(v.to_string()),
+            _ => return err("check_fp must be 64 lowercase hex characters or none"),
+        };
+        let tests = match r.raw("tests")? {
+            "none" => None,
+            v => Some(check_sha256("tests", v)?),
+        };
+        let envs = r.raw("envs")?;
+        let count: usize = match envs.parse::<usize>() {
+            Ok(n) if n <= MAX_LINE_ENVS && n.to_string() == envs => n,
+            _ => return err(format!("envs must be a whole number from 0 to {MAX_LINE_ENVS}")),
+        };
+        let mut bases: Vec<LineBase> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let v = r.raw("base")?;
+            let f: Vec<&str> = v.split(':').collect();
+            let [env, base, anc, diff, notes, subjects, tests_base, base_build] = f.as_slice() else {
+                return err("base must be env:L:ancestor:diff:notes:subjects:tests_base:base_build");
+            };
+            let env_ok = (1..=64).contains(&env.len())
+                && env.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && env.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+            if !env_ok {
+                return err("a base's env must be 1-64 lowercase letters, digits, '-' or '_'");
+            }
+            if bases.last().is_some_and(|p| p.env.as_str() >= *env) {
+                return err("bases must be in env order, each env once");
+            }
+            let base = match *base {
+                "none" => None,
+                c if (c.len() == 40 || c.len() == 64) && is_lower_hex(c) => Some(c.to_string()),
+                _ => return err("a base's L must be a full commit id or none"),
+            };
+            let ancestor = match *anc {
+                "yes" => Some(true),
+                "no" => Some(false),
+                "none" => None,
+                _ => return err("a base's ancestor must be yes, no or none"),
+            };
+            let hex = |what: &str, v: &str| -> Result<Option<String>, Error> {
+                match v {
+                    "none" => Ok(None),
+                    h if h.len() == 64 && is_lower_hex(h) => Ok(Some(h.to_string())),
+                    _ => err(format!("a base's {what} must be 64 lowercase hex characters or none")),
+                }
+            };
+            let base_build = match *base_build {
+                "none" => None,
+                n => match n.parse::<u64>() {
+                    Ok(v) if v >= 1 && v.to_string() == n && base.is_some() => Some(v),
+                    _ => return err("a base's build must be a whole number from 1, given only with L, or none"),
+                },
+            };
+            bases.push(LineBase {
+                env: env.to_string(),
+                base,
+                ancestor,
+                diff: hex("diff", diff)?,
+                notes: hex("notes", notes)?,
+                subjects: hex("subjects", subjects)?,
+                tests_base: hex("tests_base", tests_base)?,
+                base_build,
+            });
+        }
+        if let Some(extra) = r.lines.next() {
+            return err(format!("unexpected line after the build line: {extra:?}"));
+        }
+        if main_gen.is_some() != on_main {
+            return err("main_gen is there exactly when on_main=yes");
+        }
+        let l = BuildLine { key, project, build, tag, release, commit, on_main, main_gen, artifact, jobs, checks, checks_ok, check_fp, tests, bases };
+        if l.to_text() != text {
+            return err("build line is not in canonical form");
+        }
+        Ok(l)
+    }
+}
+
 struct Reader<'a> {
     lines: std::str::Split<'a, char>,
     n: usize,
@@ -573,6 +799,19 @@ impl<'a> Reader<'a> {
             return err(format!("{key} must be a full git commit id (40 or 64 lowercase hex)"));
         }
         Ok(v.to_string())
+    }
+
+    fn yes_no(&mut self, key: &str) -> Result<bool, Error> {
+        match self.raw(key)? {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => err(format!("{key} must be yes or no")),
+        }
+    }
+
+    fn sha256(&mut self, key: &str) -> Result<String, Error> {
+        let v = self.raw(key)?;
+        check_sha256(key, v)
     }
 
     fn hash(&mut self, key: &str) -> Result<String, Error> {
@@ -664,6 +903,13 @@ fn check_hash(key: &str, v: &str) -> Result<String, Error> {
     match v.strip_prefix("blake3:") {
         Some(h) if h.len() == 64 && is_lower_hex(h) => Ok(v.to_string()),
         _ => err(format!("{key} must be blake3: followed by 64 lowercase hex characters")),
+    }
+}
+
+fn check_sha256(key: &str, v: &str) -> Result<String, Error> {
+    match v.strip_prefix("sha256:") {
+        Some(h) if h.len() == 64 && is_lower_hex(h) => Ok(v.to_string()),
+        _ => err(format!("{key} must be sha256: followed by 64 lowercase hex characters")),
     }
 }
 
@@ -1058,5 +1304,88 @@ mod tests {
         assert!(e.contains("not open now"), "{e}");
         // In the window, fresh.
         assert!(mk(0).check_fresh(now + 60, 0).is_ok());
+    }
+
+    fn a_line() -> BuildLine {
+        BuildLine {
+            key: "0123456789abcdef".into(),
+            project: "shop".into(),
+            build: 412,
+            tag: "412-a1b2c3d4e5f6".into(),
+            release: "v39".into(),
+            commit: "a".repeat(40),
+            on_main: true,
+            main_gen: Some(118),
+            artifact: format!("blake3:{}", "b".repeat(64)),
+            jobs: format!("sha256:{}", "c".repeat(64)),
+            checks: format!("sha256:{}", "d".repeat(64)),
+            checks_ok: true,
+            check_fp: Some("e".repeat(64)),
+            tests: Some(format!("sha256:{}", "f".repeat(64))),
+            bases: vec![
+                LineBase {
+                    env: "live".into(),
+                    base: Some("1".repeat(40)),
+                    ancestor: Some(true),
+                    diff: Some("2".repeat(64)),
+                    notes: Some("3".repeat(64)),
+                    subjects: Some("4".repeat(64)),
+                    tests_base: None,
+                    base_build: Some(77),
+                },
+                LineBase { env: "test".into(), base: None, ancestor: None, diff: None, notes: None, subjects: None, tests_base: None, base_build: None },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_build_line_round_trips_and_only_its_canonical_form_parses() {
+        let l = a_line();
+        let t = l.to_text();
+        assert_eq!(BuildLine::parse(&t).unwrap(), l);
+        assert!(t.contains("\nbase=test:none:none:none:none:none:none:none\n"), "{t}");
+        // Any changed byte that still parses must re-serialise to the same text; these don't.
+        for (from, to) in [
+            ("on_main=yes", "on_main=Yes"),
+            ("main_gen=118", "main_gen=0118"),
+            ("envs=2", "envs=02"),
+            ("envs=2", "envs=3"),
+            ("envs=2", "envs=1"),
+            ("tag=412-", "tag=413-"),
+            ("key=0123456789abcdef", "key=0123456789ABCDEF"),
+            ("check_fp=eee", "check_fp=sha256:eee"),
+            ("base=test", "base=Test"),
+            (":none:77\n", ":none:077\n"),
+            (":none:77\n", ":none:0\n"),
+            ("base=test:none:none:none:none:none:none:none", "base=test:none:none:none:none:none:none:5"),
+            ("tests=sha256:", "tests=blake3:"),
+        ] {
+            let bad = t.replacen(from, to, 1);
+            assert_ne!(bad, t, "{from}");
+            assert!(BuildLine::parse(&bad).is_err(), "{from} -> {to} parsed");
+        }
+        // Envs out of order, or twice.
+        let swapped = t.replace("base=live", "base=zz");
+        assert!(BuildLine::parse(&swapped).unwrap_err().0.contains("env order"));
+        // main_gen only on main.
+        let mut off = a_line();
+        off.on_main = false;
+        assert!(BuildLine::parse(&off.to_text()).is_err());
+        off.main_gen = None;
+        assert!(BuildLine::parse(&off.to_text()).is_ok());
+        off.on_main = true;
+        assert!(BuildLine::parse(&off.to_text()).unwrap_err().0.contains("exactly when"));
+        // An extra line, a missing newline, a carriage return.
+        assert!(BuildLine::parse(&format!("{t}x=1\n")).is_err());
+        assert!(BuildLine::parse(t.trim_end()).is_err());
+        assert!(BuildLine::parse(&t.replace('\n', "\r\n")).is_err());
+        // At most 32 envs.
+        let mut many = a_line();
+        many.bases = (0..33)
+            .map(|i| LineBase { env: format!("e{i:02}"), base: None, ancestor: None, diff: None, notes: None, subjects: None, tests_base: None, base_build: None })
+            .collect();
+        assert!(BuildLine::parse(&many.to_text()).is_err());
+        many.bases.pop();
+        assert!(BuildLine::parse(&many.to_text()).is_ok());
     }
 }

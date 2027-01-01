@@ -136,6 +136,7 @@ fn rig() -> Rig {
             run_dir: root.join("run"),
             root_requests: false,
             sealing: root.join("sealing"),
+            root_steps_done: root.join("root-steps/done.json"),
             seal_here: None,
         },
     }

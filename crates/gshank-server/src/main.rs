@@ -53,9 +53,26 @@ async fn run() -> anyhow::Result<()> {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return gshank_server::demo::run(&args).await;
     }
+    if std::env::args().nth(1).as_deref() == Some("seal") {
+        // Root's seal on a job step, from the job unit's ExecStartPre=+ and ExecStopPost=+.
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return match gshank_server::seal::main(&args) {
+            Ok(code) => {
+                if code != std::process::ExitCode::SUCCESS {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("gshank seal: {e:#}");
+                std::process::exit(1);
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("job") {
         let dir = std::env::args().nth(2).map(PathBuf::from).ok_or_else(|| anyhow::anyhow!("usage: gshank-server job <dir>"))?;
-        let r = gshank_server::build::run_job(&dir);
+        // Under a unit (as a job user, not root's tests): only root's job/ for this step.
+        let r = gshank_server::seal::check_job_dir(&dir).and_then(|()| gshank_server::build::run_job(&dir));
         // gshank's own errors (a timeout, a log it couldn't open) never reach the job's log:
         // print them, so they are not silent.
         if let Err(e) = &r {
@@ -78,7 +95,7 @@ async fn run() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("ping-build-host") {
         let path = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/services/greenshank/server.toml"));
         let h = Config::load(&path)?.build_host.ok_or_else(|| anyhow::anyhow!("{} has no [build_host]", path.display()))?;
-        let host = gshank_server::buildhost::Ssh { connect: Box::new(gshank_server::buildhost::SshConnect(h)), artifacts: PathBuf::new() };
+        let host = gshank_server::buildhost::Ssh { connect: Box::new(gshank_server::buildhost::SshConnect(h)), artifacts: PathBuf::new(), line_key: None };
         let (version, building) = host.ping()?;
         println!("build host answers: {version}{}", if building { ", building" } else { ", idle" });
         return Ok(());

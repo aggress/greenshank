@@ -87,6 +87,12 @@ pub fn summarize(rec: &RunRecord, steps: &[FinishedStep<'_>], snapshot_ms: u64, 
             let label = clean(&f.kind.label());
             let n = f.n;
             let (narrative, hint) = match class {
+                // Killed, most likely for memory: before the compile and test readings, which
+                // would say "0 errors" or "failed with exit code 137".
+                _ if f.outcome.killed.is_some() => (
+                    format!("Step {n} ({label}) was killed (SIGKILL), most likely for memory: {}.", f.outcome.killed.as_deref().unwrap_or_default()),
+                    Some("Ask for more memory for this repo (a [lease.repo_mem] entry in gshank's own config), or ask the machine's admin.".to_string()),
+                ),
                 FailureClass::CompileError => {
                     let errs: Vec<&Diagnostic> = f.outcome.diagnostics.iter().filter(|d| d.level == "error").collect();
                     let files: BTreeSet<String> = errs.iter().filter_map(|d| d.file.as_deref()).map(clean).collect();
@@ -227,6 +233,7 @@ mod tests {
             spawn_error: None,
             fmt_files: vec![],
             deny_checks: vec![],
+            killed: None,
         };
         over(&mut o);
         Own { n, kind, cmd: String::new(), o }
@@ -394,6 +401,17 @@ mod tests {
         let s = summarize(&rec(1), &[fin(&o)], 0, 100);
         assert_eq!(s.narrative, "Cargo.lock is out of date (step 1, cargo build), so the locked build was refused.");
         assert_eq!(s.hint.as_deref(), Some("Run `cargo update -w`, check the change, and commit Cargo.lock."));
+    }
+
+    #[test]
+    fn a_step_killed_for_memory_says_so_not_exit_137() {
+        let o = own(1, StepKind::Cargo("build".into()), |o| {
+            o.exit = Some(101);
+            o.killed = Some("it ran in a 6G memory lease (leasectl), and SIGKILL is what the kernel sends when a cgroup runs out of memory".into());
+        });
+        let s = summarize(&rec(1), &[fin(&o)], 0, 100);
+        assert!(s.narrative.starts_with("Step 1 (cargo build) was killed (SIGKILL), most likely for memory: it ran in a 6G memory lease"), "{}", s.narrative);
+        assert!(s.hint.as_deref().is_some_and(|h| h.contains("[lease.repo_mem]")), "{:?}", s.hint);
     }
 
     #[test]

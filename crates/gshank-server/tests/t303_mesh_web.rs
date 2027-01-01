@@ -74,6 +74,7 @@ fn start_in(d: tempfile::TempDir, me_as: &str, keys: Vec<String>, seq_text: Opti
     let web = d.path().join("web.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         socket: sock.clone(),
         db: db.clone(),
         artifacts,
@@ -89,6 +90,8 @@ fn start_in(d: tempfile::TempDir, me_as: &str, keys: Vec<String>, seq_text: Opti
             approver: "alice".into(),
             house_apps: None,
             theme_dir: None,
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into()), ("agent".to_string(), Role::Agent.into()), ("meshd".to_string(), Role::Mesh.into())]),
@@ -421,7 +424,7 @@ fn mock_pages_for_review() {
             .replace("<body>", &format!("<body><p style=\"margin:0;padding:8px 16px;font:14px system-ui;background:#fde68a;color:#422006\">Mock from test data: {note}. The passkey buttons don't work here.</p>"))
     };
     let s = start("meshd");
-    let t1 = (row("web1", 17) + &row("build1", 18) + &row("mon1", 19) + ACCESS).into_bytes();
+    let t1 = (row("build1", 18) + &row("mon1", 19) + &row("web1", 17) + ACCESS).into_bytes();
     let st1 = Statement { seq: 1, prev: ZERO, table: sha256(&t1) }.emit().into_bytes();
     assert_eq!(chain(&s, vec![entry(7, &st1, &t1)]).0, 200);
     let next = |t: String| {
@@ -429,14 +432,17 @@ fn mock_pages_for_review() {
         (Statement { seq: 2, prev: sha256(&t1), table: sha256(&t) }.emit().into_bytes(), t)
     };
     let pages = [
-        ("mesh-enrol.html", "adding hub1 to the mesh", row("web1", 17) + &row("hub1", 20) + &row("build1", 18) + &row("mon1", 19) + ACCESS),
-        ("mesh-review.html", "a change to who may reach what", row("web1", 17) + &row("build1", 18) + &row("mon1", 19) + &ACCESS.replace("873", "874")),
+        ("mesh-enrol.html", "adding hub1 to the mesh", row("build1", 18) + &row("hub1", 20) + &row("mon1", 19) + &row("web1", 17) + ACCESS),
+        ("mesh-review.html", "a change to who may reach what", row("build1", 18) + &row("mon1", 19) + &row("web1", 17) + &ACCESS.replace("873", "874")),
     ];
     for (file, note, table) in pages {
         let (st, tb) = next(table);
         let (c, v) = ask(&s, &st, &tb);
         assert_eq!(c, 201, "{v}");
         std::fs::write(out.join(file), inline(page(&s, &format!("/m/{}", v["id"])), note)).unwrap();
+        if file == "mesh-enrol.html" {
+            std::fs::write(out.join("mesh-waiting.html"), inline(page(&s, "/mesh"), "/mesh while table 2 waits")).unwrap();
+        }
         call(&s.sock, "POST", &format!("/v1/mesh/requests/{}/cancel", v["id"]), None);
     }
     std::fs::write(out.join("mesh-hold.html"), inline(page(&start_with("meshd", vec![pinned(&key(7))], None), "/mesh"), "the hold after a restore")).unwrap();
@@ -488,4 +494,72 @@ fn a_waiting_table_is_on_the_overview_and_counted_on_the_mesh_tab() {
     assert_eq!(c, 200, "{out}");
     let home = page(&s, "/");
     assert!(home.contains("Nothing needs you") && !home.contains("house-nav-count"), "{home}");
+}
+
+// If this failed, /mesh would again show only the live table's code while a table
+// waits (the approver compared a host's code for table 29 with table 28's), or its button could
+// approve a newer table than the one whose code it showed.
+#[test]
+fn on_mesh_a_waiting_table_leads_and_its_button_approves_only_that_table() {
+    let s = start("meshd");
+    assert_eq!(chain(&s, vec![entry(7, &statement(1), &table_bytes(1))]).0, 200);
+    let live = gshank_table::show::short_code(&statement(1));
+    let (c, v) = ask(&s, &statement(2), &table_bytes(2));
+    assert_eq!(c, 201, "{v}");
+    let id = v["id"].as_i64().unwrap();
+    let html = page(&s, "/mesh");
+    let code = gshank_table::show::short_code(&statement(2));
+    let g: Vec<&str> = code.split('-').collect();
+    assert!(html.contains("Table 2 waits for your passkey"), "{html}");
+    assert!(html.contains(&format!("{}-<br>{}", g[..4].join("-"), g[4..].join("-"))), "table 2's own code, in two lines: {html}");
+    assert!(!html.contains(&live), "the live table's code isn't on the page while one waits: {html}");
+    assert!(html.contains("The machines run table 1 now."));
+    assert!(html.contains(&format!("href=\"/m/{id}\">What changes from table 1</a>")));
+    assert!(html.contains("Approve table 2 with passkey") && html.contains("data-watch=\"1\""));
+    assert_eq!(attr(&html, "challenge"), attr(&page(&s, &format!("/m/{id}")), "challenge"), "the same statement as table 2's own page");
+    let (url, ch) = (attr(&html, "approve-url"), attr(&html, "challenge"));
+    assert!(url.starts_with(&format!("/m/{id}/approve?prev=")), "{url}");
+
+    // A newer table arrives after the page loaded: the mesh service cancels 2 and asks 2'.
+    assert_eq!(call(&s.sock, "POST", &format!("/v1/mesh/requests/{id}/cancel"), None).0, 200);
+    let other = rows(&[("a", 2), ("z", 9)]).into_bytes();
+    let st = Statement { seq: 2, prev: sha256(&table_bytes(1)), table: sha256(&other) }.emit().into_bytes();
+    let (c, v) = ask(&s, &st, &other);
+    assert_eq!(c, 201, "{v}");
+    let newer = v["id"].as_i64().unwrap();
+    // The button the page showed is refused, with the words the page reloads on; nothing is approved.
+    let (c, out) = web(&s, "POST", &url, ALICE, &touch(7, CRED7, &ch));
+    assert_eq!(c, 400, "{out}");
+    assert!(out.contains("changed while you were approving"), "{out}");
+    assert_eq!(state(&s, newer)["state"], "waiting_approval");
+    assert_eq!(call(&s.sock, "GET", "/v1/mesh/latest", None).1["seq"], 1);
+    // Reloaded, the page shows the newer table, its own code and a button for it.
+    let html = page(&s, "/mesh");
+    assert!(html.contains(&format!("/m/{newer}/approve?prev=")) && !html.contains(&format!("/m/{id}/approve")), "{html}");
+    assert!(html.contains(&gshank_table::show::short_code(&st)[..19]), "{html}");
+}
+
+// If this failed, an expired or cancelled table would keep its card and button on /mesh.
+#[test]
+fn on_mesh_an_expired_or_cancelled_table_takes_its_card_away() {
+    let s = start("meshd");
+    let gone = |s: &Server| {
+        let html = page(s, "/mesh");
+        assert!(!html.contains("waits for your passkey") && !html.contains("data-approve-url"), "{html}");
+        assert!(html.contains("Latest you approved"), "the page as when nothing waits: {html}");
+    };
+    // Expired: asked more than 24 hours ago.
+    let id = waiting(&s);
+    assert!(page(&s, "/mesh").contains("Table 1 waits for your passkey"));
+    let c = rusqlite::Connection::open(&s.db).unwrap();
+    c.execute("UPDATE mesh_requests SET created_ms = created_ms - 25 * 3600 * 1000 WHERE id = ?1", [id]).unwrap();
+    gone(&s);
+    let (code, v) = web(&s, "GET", &format!("/m/{id}/state"), "Remote-User: alice\r\n", "");
+    assert_eq!(code, 200);
+    assert!(v.contains("\"state\":\"finished\"") && v.contains("expired"), "the card's watch sees it end: {v}");
+    // Cancelled by the mesh service.
+    let id = waiting(&s);
+    assert!(page(&s, "/mesh").contains("Table 1 waits for your passkey"));
+    assert_eq!(call(&s.sock, "POST", &format!("/v1/mesh/requests/{id}/cancel"), None).0, 200);
+    gone(&s);
 }

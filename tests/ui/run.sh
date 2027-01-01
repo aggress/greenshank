@@ -40,6 +40,8 @@ SPKI="$(openssl x509 -in "$DATA/cert.pem" -pubkey -noout | openssl pkey -pubin -
 # need a world of their own, with no passkey yet.
 # The look world also has a root step waiting; the root step flows have their own.
 WORLDS=("look:routine key rootstep" "lookroot:root key")
+# Screenshot suites also look at a root step waiting for its deployment and one that has run.
+[ "${UI_SUITE:-ui.test.js}" != ui.test.js ] && WORLDS+=("lookwait:routine key rootstep rootwait" "lookdone:routine key rootstep rootdone" "lookonhost:routine key rootstep rootonhost")
 [ "$BROWSER" = chromium ] && WORLDS+=("approve:routine" "reject:routine" "cancel:root" "rootapprove:routine rootflow" "rootreject:routine rootflow")
 
 echo "== worlds"

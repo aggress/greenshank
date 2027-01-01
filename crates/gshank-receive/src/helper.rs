@@ -398,6 +398,40 @@ pub fn timer_service(timer: &str) -> Result<String, Refused> {
     Ok(s)
 }
 
+/// The units other than timers that start `service` (`TriggeredBy=`): its sockets and path
+/// units. A deploy stops them before the service and starts them again before it, so a client
+/// can't start a release mid-deploy: the old one before the switch (with the snapshot and the
+/// install's migrations running), or the new one during a rollback's restore.
+/// Disabled ones are left as they are: the operator keeps them off, and a deploy neither stops
+/// nor starts them. Only for services listed with `action = "restart"`: start() starts no other.
+pub fn non_timer_triggers(service: &str) -> Result<Vec<String>, Refused> {
+    let s = systemctl(&["show", "-p", "TriggeredBy", "--value", "--", service], Duration::from_secs(30))?;
+    let mut out = vec![];
+    for t in trigger_names(service, &s)? {
+        let state = systemctl(&["show", "-p", "UnitFileState", "--value", "--", &t], Duration::from_secs(30))?;
+        if state.trim() != "disabled" {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// `TriggeredBy=`'s value for `service`, less its timers (the deploy stops listed timers
+/// already, and keeps unlisted ones off by the env's check).
+pub fn trigger_names(service: &str, value: &str) -> Result<Vec<String>, Refused> {
+    let mut out = vec![];
+    for t in value.split_whitespace() {
+        if t.ends_with(".timer") {
+            continue;
+        }
+        if !(t.ends_with(".socket") || t.ends_with(".path")) || t.contains('/') || t.starts_with('-') {
+            return Err(Refused(format!("{service} is started by {t:?}, which a deploy can't stop and start")));
+        }
+        out.push(t.to_string());
+    }
+    Ok(out)
+}
+
 /// The services an env's units are or start: services as listed, a timer's `Unit=`.
 /// Whether `unit` is one of the env's root paths that isn't installed yet (a release adds
 /// it, or a rollback took it away again): such a unit is skipped by stop, start, timers and
@@ -614,6 +648,11 @@ pub fn stop(e: &EnvSettings) -> Result<(), Refused> {
     let mut present = e.clone();
     present.units.retain(|u| !absent_root_unit(e, &u.name));
     for u in stop_order(&present, &|t: &str| timer_service(t))? {
+        if present.units.iter().any(|l| l.name == u && l.action == UnitAction::Restart) {
+            for t in non_timer_triggers(&u)? {
+                systemctl(&["stop", "--", &t], Duration::from_secs(120))?;
+            }
+        }
         systemctl(&["stop", "--", &u], Duration::from_secs(120))?;
     }
     let ids = state_ids(e);
@@ -631,8 +670,8 @@ pub fn stop(e: &EnvSettings) -> Result<(), Refused> {
     Ok(())
 }
 
-/// `start <env>`: check the units again, start the restart services (a module env restarts
-/// its program) and reload the reload ones in order, then watch each started service settle for
+/// `start <env>`: check the units again, restart the restart services (stopped or not: see below)
+/// and reload the reload ones in order, then watch each started service settle for
 /// the env's settle time.
 pub fn start(acc: &dyn Accounts, settings: &Settings, env: &str) -> Result<(), Refused> {
     let e = settings.env(env)?;
@@ -645,14 +684,30 @@ pub fn start(acc: &dyn Accounts, settings: &Settings, env: &str) -> Result<(), R
             Ok(())
         }
     };
-    // A module env restarts its program: after a failed stop or a put-back module, a plain start
-    // would leave it running on the old file.
-    let verb = if e.module.is_some() { "restart" } else { "start" };
+    // Stop, then start: never a plain start, which is a no-op on a unit still running the old
+    // release (a module env's stop may have failed or its module been put back, and something
+    // outside the deploy may have started it). Its sockets and path units, stopped with it, start
+    // in between: the service may need their file descriptors, and stopping it first frees a port
+    // a socket would bind.
     let mut started = vec![];
     for u in e.units.iter().filter(|u| u.name.ends_with(".service") && !absent_root_unit(e, &u.name)) {
         match u.action {
             UnitAction::Restart => {
-                systemctl(&[verb, "--", &u.name], Duration::from_secs(300))?;
+                systemctl(&["stop", "--", &u.name], Duration::from_secs(120))?;
+                // All its sockets in one systemctl call, sockets before path units (a path whose
+                // condition holds starts the service at once). Still one transaction per unit, but
+                // queued back to back, so a client of the first is far less likely to start the
+                // service before the last listens (which then refuses: "Socket service already
+                // active, refusing"). Sockets that must come up together should Wants= each other,
+                // which puts them in one transaction.
+                let mut triggers = non_timer_triggers(&u.name)?;
+                triggers.sort_by_key(|t| t.ends_with(".path"));
+                if !triggers.is_empty() {
+                    let mut args = vec!["start", "--"];
+                    args.extend(triggers.iter().map(String::as_str));
+                    systemctl(&args, Duration::from_secs(60))?;
+                }
+                systemctl(&["start", "--", &u.name], Duration::from_secs(300))?;
                 started.push(u.name.clone());
             }
             UnitAction::Reload => {
@@ -823,6 +878,44 @@ pub fn ignore_signals() {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT, libc::SIGTSTP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGPIPE] {
         // SAFETY: setting a signal to SIG_IGN is always sound.
         unsafe { libc::signal(sig, libc::SIG_IGN) };
+    }
+}
+
+/// The child a hang-up or TERM is passed on to (0: none).
+static FORWARD_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn pass_on(sig: libc::c_int) {
+    // Ctrl-C and Ctrl-\ reach the child from the terminal itself. A hang-up or TERM may come to
+    // this process alone (sudo-rs passes them on to its child only), so it goes on to the child.
+    if sig == libc::SIGHUP || sig == libc::SIGTERM {
+        let pid = FORWARD_TO.load(std::sync::atomic::Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+}
+
+/// While `pid` runs, pass a hang-up or TERM on to it; 0 when it has ended.
+pub fn forward_to(pid: u32) {
+    FORWARD_TO.store(i32::try_from(pid).unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Outlive the terminal's Ctrl-C, Ctrl-\, hang-up and a TERM while a child runs, and wait for it:
+/// a handler, unlike SIG_IGN, goes back to the default in the child at exec, so the child still
+/// gets them and ends in its own way; a hang-up or TERM is passed on to the child named by
+/// [`forward_to`]. SA_RESTART resumes an interrupted wait.
+pub fn outlive_signals() {
+    for sig in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM, libc::SIGQUIT] {
+        // SAFETY: a zeroed sigaction is a valid start; the handler is async-signal-safe (an atomic
+        // load and kill), and sigemptyset and sigaction have no other preconditions.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
     }
 }
 
@@ -1273,6 +1366,16 @@ mod tests {
         assert!(settled(&f("active", "10", "0"), &f("active", "11", "1")).unwrap_err().contains("restarted"));
         assert!(settled(&f("active", "10", "0"), &f("active", "11", "0")).unwrap_err().contains("main process"));
         assert!(settled(&f("active", "10", "0"), &f("failed", "0", "0")).unwrap_err().contains("failed"));
+    }
+
+    #[test]
+    fn a_services_sockets_and_paths_are_its_triggers_and_timers_are_not() {
+        assert_eq!(trigger_names("w.service", "w-a.socket w.timer w-b.socket w.path\n").unwrap(), ["w-a.socket", "w-b.socket", "w.path"]);
+        assert!(trigger_names("w.service", "").unwrap().is_empty());
+        for bad in ["w.target", "../x.socket", "-x.socket", "w.mount"] {
+            let r = trigger_names("w.service", bad).unwrap_err().0;
+            assert!(r.contains("can't stop and start"), "{bad}: {r}");
+        }
     }
 
     #[test]

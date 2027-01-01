@@ -50,6 +50,7 @@ fn start_with(me_as: &str, keys: Vec<String>, seq_text: Option<&str>) -> Server 
     }
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         socket: sock.clone(),
         db: db.clone(),
         artifacts,
@@ -65,6 +66,8 @@ fn start_with(me_as: &str, keys: Vec<String>, seq_text: Option<&str>) -> Server 
             approver: "alice".into(),
             house_apps: None,
             theme_dir: None,
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into()), ("agent".to_string(), Role::Agent.into()), ("meshd".to_string(), Role::Mesh.into())]),

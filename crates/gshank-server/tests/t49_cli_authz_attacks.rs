@@ -68,6 +68,7 @@ fn start(me_as: &str, seed: impl FnOnce(&Path, &Path) + Send + 'static) -> Serve
     // alice is the owner whatever we are, so an owner route exists to try to reach.
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: db.clone(),

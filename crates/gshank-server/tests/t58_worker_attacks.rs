@@ -251,6 +251,7 @@ fn world(n_deploys: usize, with_artifact: bool, with_dirs: bool) -> World {
             toolchain: p("toolchain"),
             artifacts: d.path().join("artifacts"),
             deny: None,
+            nextest: None,
             fetch_hosts: vec![],
             fetch_max_mb: 200,
             fetch_keys: BTreeMap::new(),
@@ -555,6 +556,7 @@ fn api_world() -> Api {
     )]);
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: db_path.clone(),

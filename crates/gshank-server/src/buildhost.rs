@@ -91,8 +91,19 @@ impl Drop for Heartbeat {
 pub trait BuildHost: Send + Sync {
     /// Build `commit` of `project` as `release`. `repo` is the server's record of the
     /// project's repo; a remote build host uses its own list instead.
+    /// `bases`: ask for root's line, binding each env's last-deployed commit (none: no line).
     #[allow(clippy::too_many_arguments)] // each is a distinct fact about the build
-    fn build(&self, id: i64, project: &str, repo: &str, commit: &str, release: &str, test: &TestSettings, say: &mut dyn FnMut(&str)) -> Result<Built>;
+    fn build(
+        &self,
+        id: i64,
+        project: &str,
+        repo: &str,
+        commit: &str,
+        release: &str,
+        test: &TestSettings,
+        bases: Option<&[crate::line::Base]>,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Built>;
     fn changes(&self, deployment: i64, project: &str, from: Option<&str>, to: &str) -> Result<Changes>;
     fn tags(&self, project: &str, repo: &str, pattern: &str) -> Result<Vec<(String, String)>>;
     /// `main`'s commit on the remote; `None` when the audit can't try this repo (no deploy key).
@@ -107,6 +118,10 @@ pub trait BuildHost: Send + Sync {
     fn script_changes(&self, _step: i64, _project: &str, _repo: &str, _from: Option<&str>, _to: &str, _path: &str) -> Result<Changes> {
         bail!("this build host can't show root step scripts")
     }
+    /// The public key root's build lines are checked with; none: builds ask for no line.
+    fn line_key(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// This machine's folders and runner: today's functions.
@@ -116,8 +131,18 @@ pub struct Local {
 }
 
 impl BuildHost for Local {
-    fn build(&self, id: i64, project: &str, repo: &str, commit: &str, release: &str, test: &TestSettings, say: &mut dyn FnMut(&str)) -> Result<Built> {
-        build::release_build(self.runner.as_ref(), &self.dirs, id, project, repo, commit, release, test, say)
+    fn build(
+        &self,
+        id: i64,
+        project: &str,
+        repo: &str,
+        commit: &str,
+        release: &str,
+        test: &TestSettings,
+        bases: Option<&[crate::line::Base]>,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Built> {
+        build::release_build_with(self.runner.as_ref(), &self.dirs, id, project, repo, commit, release, test, bases.unwrap_or_default(), say)
     }
     fn changes(&self, deployment: i64, project: &str, from: Option<&str>, to: &str) -> Result<Changes> {
         build::release_changes(self.runner.as_ref(), &self.dirs, deployment, project, from, to)
@@ -150,6 +175,7 @@ pub fn dirs(b: &BuildConfig, artifacts: &Path) -> Dirs {
         toolchain: b.toolchain.clone(),
         artifacts: artifacts.to_path_buf(),
         deny: b.cargo_deny.clone().zip(b.deny_config.clone()),
+        nextest: b.cargo_nextest.clone(),
         fetch_hosts: b.fetch_hosts.clone(),
         fetch_max_mb: b.fetch_max_mb,
         fetch_keys: b.fetch_keys.clone(),
@@ -177,6 +203,11 @@ pub enum Request {
         test_minutes: u32,
         test_jobs: u32,
         test_tz: String,
+        /// Asks for root's build line with the build: each env of the project and what the
+        /// server last deployed there (`line::bases_ok`). Sent only by a server set to verify
+        /// lines (`[build_host] line_key`): an older build host refuses the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bases: Option<Vec<crate::line::Base>>,
     },
     Changes {
         deployment: i64,
@@ -316,6 +347,9 @@ impl Connect for SshConnect {
 pub struct Ssh {
     pub connect: Box<dyn Connect>,
     pub artifacts: PathBuf,
+    /// The build host's line key (`[build_host] line_key`, the raw ed25519 public key): set,
+    /// builds ask for root's line and check it with this.
+    pub line_key: Option<Vec<u8>>,
 }
 
 /// One call's replies, read line by line.
@@ -445,6 +479,13 @@ impl Ssh {
                 fetch: built.fetch.clone(),
                 sha256: Some(sha256),
                 files,
+                // The build host's word too: kept only when it is small and plain.
+                checks: built.checks.clone().filter(|c| c.len() <= 40 && c.iter().all(build::plain_check)),
+                // The build host's word, like the toolchain: checked for shape only.
+                check_fp: built.check_fp.clone().filter(|f| f.len() == 64 && f.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+                // Root's line on the build host: the worker checks it against the key in server.toml.
+                line: built.line.clone(),
+                line_sig: built.line_sig.clone(),
             })
         })();
         if result.is_err() {
@@ -476,7 +517,20 @@ pub fn remove_stale_parts(artifacts: &Path) {
 }
 
 impl BuildHost for Ssh {
-    fn build(&self, id: i64, project: &str, _repo: &str, commit: &str, release: &str, test: &TestSettings, say: &mut dyn FnMut(&str)) -> Result<Built> {
+    fn line_key(&self) -> Option<&[u8]> {
+        self.line_key.as_deref()
+    }
+    fn build(
+        &self,
+        id: i64,
+        project: &str,
+        _repo: &str,
+        commit: &str,
+        release: &str,
+        test: &TestSettings,
+        bases: Option<&[crate::line::Base]>,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Built> {
         let req = Request::Build {
             id,
             project: project.into(),
@@ -485,6 +539,7 @@ impl BuildHost for Ssh {
             test_minutes: test.minutes,
             test_jobs: test.jobs,
             test_tz: test.tz.clone(),
+            bases: bases.map(<[_]>::to_vec),
         };
         let mut call = self.call(&req)?;
         let mut said = 0usize;
@@ -745,11 +800,18 @@ pub fn serve(cfg: &HostConfig, runner: Arc<dyn Runner>, conn: UnixStream, hooks:
                 Err(e) => return refuse(format!("{e:#}")),
             }
         }
-        Request::Build { id, project, commit, release, test_minutes, test_jobs, test_tz } => {
+        Request::Build { id, project, commit, release, test_minutes, test_jobs, test_tz, bases } => {
             let Some(r) = repo(&project) else { return refuse(format!("{project:?} is not in build-host.toml")) };
             let test = TestSettings::new(Some(test_minutes as i64), Some(test_jobs as i64), Some(test_tz.clone()));
-            if id < 1 || !hex40(&commit) || !crate::api::release_name_ok(&release) || test.minutes != test_minutes || test.jobs != test_jobs || test.tz != test_tz {
-                return refuse("not a build this build host takes (build id, commit, release name or test settings)".into());
+            if id < 1
+                || !hex40(&commit)
+                || !crate::api::release_name_ok(&release)
+                || test.minutes != test_minutes
+                || test.jobs != test_jobs.min(crate::build::MAX_JOBS)
+                || test.tz != test_tz
+                || bases.as_deref().is_some_and(|b| !crate::line::bases_ok(b))
+            {
+                return refuse("not a build this build host takes (build id, commit, release name, test settings or envs)".into());
             }
             let lock = open_lock(&lock_path)?;
             if !try_lock(&lock, libc::LOCK_EX) {
@@ -779,7 +841,7 @@ pub fn serve(cfg: &HostConfig, runner: Arc<dyn Runner>, conn: UnixStream, hooks:
             }
             let mut said_ok = true;
             let beat = Heartbeat::start(send.clone(), HEARTBEAT);
-            let built = build::release_build(runner.as_ref(), &dirs, id, &project, &r, &commit, &release, &test, |l| {
+            let built = build::release_build_with(runner.as_ref(), &dirs, id, &project, &r, &commit, &release, &test, bases.as_deref().unwrap_or_default(), |l| {
                 beat.said(l);
                 said_ok = said_ok && send(&Reply::Say(l.to_string())).is_ok();
             });
@@ -796,6 +858,11 @@ pub fn serve(cfg: &HostConfig, runner: Arc<dyn Runner>, conn: UnixStream, hooks:
                     // refuses fields it doesn't know, so they are never sent.
                     b.sha256 = None;
                     b.files.clear();
+                    // Root's line goes only to a server that asked for it.
+                    if bases.is_none() {
+                        b.line = None;
+                        b.line_sig = None;
+                    }
                     let hex = b.artifact.trim_start_matches("blake3:");
                     let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(dirs.artifacts.join(format!("{hex}.tar.zst")))?;
                     let size = f.metadata()?.len();

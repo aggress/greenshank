@@ -177,6 +177,7 @@ fn world_opts(deploy_section: &str, kit: bool) -> World {
         run_dir: root.join("run"),
         root_requests: false,
         sealing: root.join("sealing"),
+        root_steps_done: root.join("root-steps/done.json"),
         seal_here: Some(gshank_receive::serve::SealHere {
             owner: gshank_receive::seal::Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
             sealed: root.join("sealed"),
@@ -197,6 +198,7 @@ fn world_opts(deploy_section: &str, kit: bool) -> World {
         poll_minutes: None,
         cargo_deny: None,
         deny_config: None,
+        cargo_nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: BTreeMap::new(),
@@ -215,6 +217,7 @@ fn world_opts(deploy_section: &str, kit: bool) -> World {
     let web = d.path().join("web.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: d.path().join("g.db"),
@@ -231,6 +234,8 @@ fn world_opts(deploy_section: &str, kit: bool) -> World {
             approver: "alice".into(),
             house_apps: kit.then(|| d.path().join("apps.js")),
             theme_dir: kit.then(|| test_kit(&d)),
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into())]),
@@ -566,6 +571,34 @@ fn repo_written_values_are_escaped_on_the_approval_page() {
     assert!(!page.contains("quote \" and ' and <b>"), "no raw quotes/tags from the note");
     // A javascript: URL the repo wrote must never become a clickable href.
     assert!(!page.contains("href=\"javascript:"), "a javascript: URL is not an href: {page}");
+}
+
+// The release's one sentence, the asker's words, shown as theirs and escaped; one that
+// could hide or reorder words is refused; one from an older CLI that sends none says so.
+#[test]
+fn the_release_sentence_is_the_projects_words_escaped_and_checked() {
+    let w = world();
+    register_key(&w);
+    let b = build(&w, "v1")["id"].as_i64().unwrap();
+    for bad in ["x".repeat(121), "two\nlines".into(), "rev\u{202E}ersed".into(), "zero\u{200B}width".into()] {
+        let body = serde_json::json!({ "env": "prod-hello", "build": b, "why": bad }).to_string();
+        let (code, v) = call(&w.sock, "POST", "/v1/deployments", Some(&body));
+        assert_eq!(code, 400, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("at most 120 characters"), "{v}");
+    }
+    let body = serde_json::json!({ "env": "prod-hello", "build": b, "why": "Fixes the <b>login</b> page" }).to_string();
+    let (code, v) = call(&w.sock, "POST", "/v1/deployments", Some(&body));
+    assert_eq!(code, 202, "{v}");
+    let id = v["id"].as_i64().unwrap();
+    let (_, d) = call(&w.sock, "GET", &format!("/v1/deployments/{id}"), None);
+    assert_eq!(d["why"], "Fixes the <b>login</b> page", "{d}");
+    let (_, page) = raw(&w, "GET", &format!("/d/{id}"), "Remote-User: alice\r\n", "");
+    assert!(page.contains("<p class=\"ap-for\">Hello</p>"), "{page}");
+    assert!(page.contains("<span class=\"says-who\">Hello says:</span> <bdi>Fixes the &lt;b&gt;login&lt;/b&gt; page</bdi>"), "{page}");
+    assert!(page.find("class=\"ap-for\"").unwrap() < page.find("<h1>").unwrap());
+    let old = waiting_deploy(&w, b);
+    let (_, page) = raw(&w, "GET", &format!("/d/{old}"), "Remote-User: alice\r\n", "");
+    assert!(page.contains("<p class=\"says says-none\">Hello gave no summary of what this does.</p>"), "{page}");
 }
 
 // G3 holds on reads too: the page opens only for exactly one header carrying the exact
@@ -933,7 +966,7 @@ fn a_root_step_is_asked_for_signed_and_kept_on_its_host_and_only_one_waits_per_h
     // commit), and the approver can reject it with their passkey.
     let (code, v) = ask("[]");
     assert_eq!(code, 409, "{v}");
-    assert!(v["error"].as_str().is_some_and(|e| e.contains(&format!("root step {id} waits on build1"))), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains(&format!("root step {id} (hello's scripts/install/pilot.sh) waits on build1"))), "{v}");
     std::fs::remove_dir_all(&kept).unwrap();
     let (code, v) = ask("[]");
     assert_eq!(code, 202, "{v}");

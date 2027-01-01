@@ -19,17 +19,17 @@ SupplementaryGroups=gshank-work
 UMask=0022
 # Low CPU and IO priority, and a soft memory ceiling (greenshank.slice).
 Slice=greenshank.slice
+# Root's seal, before anything else: it checks the build's folders are the ones it saw at the
+# last step's end, takes job/, and writes the job.json the job runs from itself, keeping a copy in
+# sealed/ (root's). It fails the start, and the job doesn't run, on any surprise. No "-".
+ExecStartPre=+/services/greenshank/bin/gshank-server seal start fetch %i
 ExecStart=/services/greenshank/bin/gshank-server job /services/greenshank/disk/builds/%i/job
-# A folder the job made in job/ is opened to its group (gshank is in it) before job/ moves to
-# steps/, so the server can remove it at prune (no sticky bit kept). As gshank-fetch, each folder before
-# find looks inside it. Before the result, so the next step waits for it.
-ExecStopPost=-/bin/sh -c '/usr/bin/find /services/greenshank/disk/builds/%i/job -xdev -type d -user gshank-fetch -exec /usr/bin/chmod u+rwx,g+rwx,a-t {} ";"'
-# Then as root ("+"), after every process of the job has been killed, into a folder the job
-# can't write: so the job can't fake its own result. Appended: the server takes the Nth line for
-# the tag's Nth start (both templates share the file), so every start leaves exactly one.
-# systemd 259 runs even "+" commands in the job's mount namespace, so results/ is bound in below;
-# each file is root:gshank 0640, so a job can't read another build's verdicts either.
-ExecStopPost=+/bin/sh -c 'umask 027; echo "$$EXIT_STATUS $$SERVICE_RESULT" >> /services/greenshank/results/%i && chown root:gshank /services/greenshank/results/%i'
+# Then as root ("+"), after every process of the job has been killed: root's seal copies what the
+# step left in job/ into sealed/ (never through a link), takes group and other write, set-id bits
+# and ACLs off everything in work/export and work/out, records the folders, gives job/ back to
+# gshank, and only then appends the verdict line to results/<tag>: "$EXIT_STATUS $SERVICE_RESULT",
+# or "seal failed". One line for every start. results/ and sealed/ are bound in below.
+ExecStopPost=+/services/greenshank/bin/gshank-server seal stop fetch %i
 RuntimeMaxSec=2h
 PrivateNetwork=no
 # Its own process namespace, as gshank-build's: two fetch jobs at once (an audit during a
@@ -54,6 +54,8 @@ LockPersonality=yes
 # Only its own operation, plus the mirrors, the crate cache and
 # the deploy keys it owns: an empty, read-only /services/greenshank otherwise, so no other build,
 # no finished step, and none of db/, keys/ or artifacts/ exists in a job.
+# Root's build-line key (crate::line) is root's 0600 anyway; no job sees it at all.
+InaccessiblePaths=-/etc/greenshank/build-line.key
 TemporaryFileSystem=/services/greenshank:ro
 BindReadOnlyPaths=/services/greenshank/bin /services/greenshank/deny.toml -/services/greenshank/advisories -/services/greenshank/repo-keys
-BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/disk/cargo /services/greenshank/disk/mirrors /services/greenshank/results
+BindPaths=/services/greenshank/disk/builds/%i /services/greenshank/disk/cargo /services/greenshank/disk/mirrors /services/greenshank/results /services/greenshank/disk/sealed

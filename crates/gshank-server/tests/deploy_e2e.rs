@@ -221,6 +221,7 @@ fn world_with(deny: bool) -> World {
         run_dir: root.join("run"),
         root_requests: false,
         sealing: root.join("sealing"),
+        root_steps_done: root.join("root-steps/done.json"),
         seal_here: Some(gshank_receive::serve::SealHere {
             owner: gshank_receive::seal::Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
             sealed: root.join("sealed"),
@@ -241,6 +242,7 @@ fn world_with(deny: bool) -> World {
         poll_minutes: None,
         cargo_deny: if deny { cargo_deny() } else { None },
         deny_config: deny.then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/deploy/build-host/deny.toml")),
+        cargo_nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: BTreeMap::new(),
@@ -259,6 +261,7 @@ fn world_with(deny: bool) -> World {
     let web = d.path().join("web.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: d.path().join("g.db"),
@@ -275,6 +278,8 @@ fn world_with(deny: bool) -> World {
             approver: "alice".into(),
             house_apps: None,
             theme_dir: None,
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into())]),

@@ -249,6 +249,38 @@ const MIGRATIONS: &[&str] = &[
         SELECT min(n.id) FROM root_steps n WHERE n.host = root_steps.host AND n.outcome = 'root_step_waiting' AND n.id > root_steps.id
     ) WHERE outcome IN ('root_step_waiting', 'unknown') AND done_ms IS NULL;
     "#,
+    // 23: a root step tied to a deployment can't be approved until that deployment has deployed
+    // (a step once ran 43 s before the deployment it needed had applied there).
+    r#"
+    ALTER TABLE root_steps ADD COLUMN after_deployment INTEGER;
+    "#,
+    // 24: how the host says a root step ended (apply-root records it, status reports it).
+    r#"
+    ALTER TABLE root_steps ADD COLUMN host_ending TEXT;
+    "#,
+    // 25: the asker's reason, in words, for every notice of the step.
+    r#"
+    ALTER TABLE root_steps ADD COLUMN why TEXT;
+    "#,
+    // 26: what a release does, in one sentence of the asking project's, for its approval page.
+    r#"
+    ALTER TABLE deployments ADD COLUMN why TEXT;
+    "#,
+    // 27: what defines passing for each build (docs/cedar-releases.md §2), for the approval policy.
+    r#"
+    ALTER TABLE builds ADD COLUMN check_fp TEXT;
+    "#,
+    // 28: the project's own check steps as each release build ran them (docs/cedar-releases.md §1).
+    r#"
+    ALTER TABLE builds ADD COLUMN checks TEXT;
+    "#,
+    // 29: root's signed build line from the build host, and the server's check of it
+    // (docs/cedar-signer-receiver.md §1b).
+    r#"
+    ALTER TABLE builds ADD COLUMN line TEXT;
+    ALTER TABLE builds ADD COLUMN line_sig TEXT;
+    ALTER TABLE builds ADD COLUMN line_check TEXT;
+    "#,
 ];
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -620,6 +652,9 @@ pub struct Deployment {
     /// The machine's sequence number the build host watches it under (the number apply-root asks for).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+    /// What the release does, in one sentence of the asker's; none from an older CLI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A deployment of `build` (whose release, commit and artifact it copies) to `env`.
@@ -630,6 +665,12 @@ pub fn new_deployment(c: &Connection, env: &str, b: &Build, hotfix: bool, state:
         params![env, b.id, b.release, b.commit, artifact, hotfix, state, by, now_ms as i64],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+/// What deployment `id` does, in the asker's sentence, set as it is made.
+pub fn set_deployment_why(c: &Connection, id: i64, why: &str) -> Result<()> {
+    c.execute("UPDATE deployments SET why = ?2 WHERE id = ?1", params![id, why])?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -655,11 +696,19 @@ pub struct RootStep {
     pub done_ms: Option<i64>,
     /// The owner's note when closing it.
     pub done_note: Option<String>,
+    /// Who said it has run: `web:<name>` for the approver's button, else the owner's account.
+    pub done_by: Option<String>,
     /// The newer step that reached the same host: the host keeps only its newest, so this one
     /// no longer waits there (run, declined or replaced).
     pub replaced_by: Option<i64>,
+    /// The deployment this step waits for: it can't be approved until that one has deployed.
+    pub after_deployment: Option<i64>,
+    /// How its host says it ended (`ran`, `failed` or `declined`), when the host reported it.
+    pub host_ending: Option<String>,
+    /// The asker's reason, in words (at most 120 characters), shown wherever the step is.
+    pub why: Option<String>,
     /// What the step is now, in one word: waiting_approval, sending, waiting_on_host, run,
-    /// superseded, window_closed, or its outcome (rejected, refused, not_sent, unknown, expired).
+    /// failed_on_host, declined_on_host, superseded, window_closed, or its outcome (rejected, refused, not_sent, unknown, expired).
     pub status: String,
 }
 
@@ -682,11 +731,24 @@ impl RootStep {
             && gshank_statement::RootStep::parse(&self.statement).is_ok_and(|s| s.not_after.saturating_mul(1000) > now_ms)
     }
 
+    /// Whether its host may yet report how it ended: as [`Self::may_wait_on_host`], and
+    /// for [`ENDING_GRACE_MS`] after its window, for a step answered near the end that ran on.
+    pub fn may_end_on_host(&self, now_ms: u64) -> bool {
+        matches!(self.outcome.as_deref(), Some("root_step_waiting" | "unknown"))
+            && self.done_ms.is_none()
+            && self.replaced_by.is_none()
+            && gshank_statement::RootStep::parse(&self.statement).is_ok_and(|s| s.not_after.saturating_mul(1000).saturating_add(ENDING_GRACE_MS) > now_ms)
+    }
+
     /// `status`, worked out from the row at `now_ms`.
     fn status_at(&self, now_ms: u64) -> String {
         match (self.state.as_str(), self.outcome.as_deref()) {
             (s @ ("waiting_approval" | "sending"), _) => s.to_string(),
-            (_, Some("root_step_waiting" | "unknown")) if self.done_ms.is_some() => "run".to_string(),
+            (_, Some("root_step_waiting" | "unknown")) if self.done_ms.is_some() => match self.host_ending.as_deref() {
+                Some("failed") => "failed_on_host".to_string(),
+                Some("declined") => "declined_on_host".to_string(),
+                _ => "run".to_string(),
+            },
             (_, Some("root_step_waiting" | "unknown")) if self.replaced_by.is_some() => "superseded".to_string(),
             (_, Some("root_step_waiting")) if self.waits_on_host(now_ms) => "waiting_on_host".to_string(),
             (_, Some("root_step_waiting")) => "window_closed".to_string(),
@@ -711,6 +773,24 @@ pub fn new_root_step(
     now_ms: u64,
     statement: impl FnOnce(i64) -> String,
 ) -> Result<Option<(i64, String)>> {
+    new_root_step_after(c, project, host, commit, script, args, by, now_ms, None, None, statement)
+}
+
+/// `new_root_step`, tied to deployment `after`: it can't be approved until that one has deployed.
+#[allow(clippy::too_many_arguments)] // each is a distinct fact about the step
+pub fn new_root_step_after(
+    c: &Connection,
+    project: &str,
+    host: &str,
+    commit: &str,
+    script: &str,
+    args: &str,
+    by: &str,
+    now_ms: u64,
+    after: Option<i64>,
+    why: Option<&str>,
+    statement: impl FnOnce(i64) -> String,
+) -> Result<Option<(i64, String)>> {
     // The server's one connection is behind a mutex, so nothing else writes in between.
     let tx = c.unchecked_transaction()?;
     let busy: i64 = tx.query_row("SELECT count(*) FROM root_steps WHERE host = ?1 AND state IN ('waiting_approval', 'sending')", [host], |r| r.get(0))?;
@@ -718,8 +798,8 @@ pub fn new_root_step(
         return Ok(None);
     }
     tx.execute(
-        "INSERT INTO root_steps (project, host, commit_id, script, args, statement, state, requested_by, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, '', 'waiting_approval', ?6, ?7)",
-        params![project, host, commit, script, args, by, now_ms as i64],
+        "INSERT INTO root_steps (project, host, commit_id, script, args, statement, state, requested_by, created_ms, after_deployment, why) VALUES (?1, ?2, ?3, ?4, ?5, '', 'waiting_approval', ?6, ?7, ?8, ?9)",
+        params![project, host, commit, script, args, by, now_ms as i64, after, why],
     )?;
     let id = tx.last_insert_rowid();
     let text = statement(id);
@@ -730,7 +810,7 @@ pub fn new_root_step(
 
 pub fn root_steps(c: &Connection, id: Option<i64>, limit: u32) -> Result<Vec<RootStep>> {
     let mut st = c.prepare(
-        "SELECT id, project, host, commit_id, script, args, statement, state, outcome, message, requested_by, created_ms, decided_by, finished_ms, done_ms, done_note, replaced_by FROM root_steps WHERE ?1 IS NULL OR id = ?1 ORDER BY id DESC LIMIT ?2",
+        "SELECT id, project, host, commit_id, script, args, statement, state, outcome, message, requested_by, created_ms, decided_by, finished_ms, done_ms, done_note, replaced_by, after_deployment, done_by, host_ending, why FROM root_steps WHERE ?1 IS NULL OR id = ?1 ORDER BY id DESC LIMIT ?2",
     )?;
     let now = gshank_core::time::now_ms();
     let rows = st.query_map(params![id, limit], |r| {
@@ -752,12 +832,71 @@ pub fn root_steps(c: &Connection, id: Option<i64>, limit: u32) -> Result<Vec<Roo
             done_ms: r.get(14)?,
             done_note: r.get(15)?,
             replaced_by: r.get(16)?,
+            after_deployment: r.get(17)?,
+            done_by: r.get(18)?,
+            host_ending: r.get(19)?,
+            why: r.get(20)?,
             status: String::new(),
         };
         x.status = x.status_at(now);
         Ok(x)
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Where a root step's deployment is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterDeployment {
+    /// Not tied to one, or it has deployed: the step may be approved.
+    Ready,
+    /// Not finished yet: waiting for approval, queued or applying (its state).
+    Waiting(i64, String),
+    /// Finished another way (its outcome): this step won't become approvable.
+    Ended(i64, String),
+}
+
+/// Where deployment `id` is, for a root step that waits for it.
+pub fn after_deployment(c: &Connection, id: Option<i64>) -> Result<AfterDeployment> {
+    let Some(id) = id else { return Ok(AfterDeployment::Ready) };
+    let row: Option<(String, Option<String>)> = c.query_row("SELECT state, outcome FROM deployments WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(match row {
+        None => AfterDeployment::Ended(id, "missing".into()),
+        Some((s, _)) if s != "finished" => AfterDeployment::Waiting(id, s),
+        Some((_, Some(o))) if o == "deployed" => AfterDeployment::Ready,
+        // Polling the machine may still settle an unknown outcome as deployed.
+        Some((_, Some(o))) if o == "unknown" => AfterDeployment::Waiting(id, o),
+        Some((_, o)) => AfterDeployment::Ended(id, o.unwrap_or_else(|| "unknown".into())),
+    })
+}
+
+/// Whether root step `r` may be approved now: its own deployment has deployed, and none
+/// of its project's deployments to that host is approved and still applying (one approved after
+/// the step was asked for, or on another env there), so it can't run while a release changes.
+pub fn root_step_gate(c: &Connection, r: &RootStep) -> Result<AfterDeployment> {
+    let own = after_deployment(c, r.after_deployment)?;
+    if own != AfterDeployment::Ready {
+        return Ok(own);
+    }
+    let busy: Option<(i64, String)> = c
+        .query_row(
+            "SELECT d.id, d.state FROM deployments d JOIN envs e ON e.name = d.env WHERE e.project = ?1 AND e.host = ?2 AND d.state IN ('queued', 'sending') ORDER BY d.id DESC LIMIT 1",
+            params![r.project, r.host],
+            |x| Ok((x.get(0)?, x.get(1)?)),
+        )
+        .optional()?;
+    Ok(busy.map_or(AfterDeployment::Ready, |(id, st)| AfterDeployment::Waiting(id, st)))
+}
+
+/// The deployments of `project` to an env on `host` that haven't finished, oldest first.
+pub fn unfinished_deployments(c: &Connection, project: &str, host: &str) -> Result<Vec<i64>> {
+    let mut st = c.prepare("SELECT d.id FROM deployments d JOIN envs e ON e.name = d.env WHERE e.project = ?1 AND e.host = ?2 AND d.state != 'finished' ORDER BY d.id")?;
+    let ids = st.query_map(params![project, host], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Deployment `id`'s env's project and host, if it exists.
+pub fn deployment_place(c: &Connection, id: i64) -> Result<Option<(String, String)>> {
+    Ok(c.query_row("SELECT e.project, e.host FROM deployments d JOIN envs e ON e.name = d.env WHERE d.id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
 /// What waits for the approver's passkey: deployments and root steps (the pages' badge).
@@ -784,7 +923,10 @@ pub const ROOT_STEP_HOLD_MS: u64 = 3600 * 1000;
 /// rejected by the approver within the last hour and not lifted by an owner.
 pub fn root_step_hold(c: &Connection, by: &str, host: &str, now_ms: u64) -> Result<Option<(i64, u64)>> {
     Ok(c.query_row(
-        "SELECT id, decided_ms FROM root_steps WHERE requested_by = ?1 AND host = ?2 AND outcome = 'rejected' AND hold_cleared_by IS NULL AND decided_ms > ?3 ORDER BY decided_ms DESC LIMIT 1",
+        // A step rejected because the deployment it waited for failed isn't the asker's doing.
+        "SELECT id, decided_ms FROM root_steps WHERE requested_by = ?1 AND host = ?2 AND outcome = 'rejected' AND hold_cleared_by IS NULL AND decided_ms > ?3
+           AND (after_deployment IS NULL OR EXISTS (SELECT 1 FROM deployments d WHERE d.id = root_steps.after_deployment AND (d.state != 'finished' OR d.outcome = 'deployed')))
+         ORDER BY decided_ms DESC LIMIT 1",
         params![by, host, now_ms.saturating_sub(ROOT_STEP_HOLD_MS) as i64],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64 + ROOT_STEP_HOLD_MS)),
     )
@@ -816,6 +958,56 @@ pub fn close_root_step(c: &Connection, id: i64, by: &str, note: &str, now_ms: u6
     Ok(c.execute(
         "UPDATE root_steps SET done_ms = ?2, done_by = ?3, done_note = ?4 WHERE id = ?1 AND outcome IN ('root_step_waiting', 'unknown') AND done_ms IS NULL AND replaced_by IS NULL",
         params![id, now_ms as i64, by, note],
+    )? == 1)
+}
+
+/// How long after a root step's window its host is still asked how it ended.
+pub const ENDING_GRACE_MS: u64 = 2 * 3600 * 1000;
+
+/// The host reports how root step `id` ended (`ran`, `failed` or `declined`, at `at_ms` by its
+/// clock): closes it, whatever its window, if it was sent there and is still open.
+pub fn host_ended_root_step(c: &Connection, id: i64, host: &str, ending: &str, at_ms: u64, now_ms: u64) -> Result<bool> {
+    host_ended_root_step_with(c, id, host, ending, at_ms, now_ms, None, None, None)
+}
+
+/// The note a step's end leaves: when, then how the script ended and its last `SUMMARY` line as
+/// the host passed them, cleaned and bounded again here. A host too old to pass them
+/// leaves the note as before.
+pub fn ending_note(host: &str, ending: &str, at_ms: u64, exit: Option<&str>, summary: Option<&str>, copied: Option<bool>) -> String {
+    use gshank_receive::rootstep::{SUMMARY_MAX, bounded, clean_text, exit_ok, is_summary};
+    let mut note = format!("{host} reports it {ending} at {}", gshank_statement::format_time(at_ms / 1000));
+    let summary = summary.map(|s| bounded(clean_text(s).trim(), SUMMARY_MAX)).filter(|s| is_summary(s));
+    match (exit.filter(|x| exit_ok(x)), summary) {
+        (Some(x), Some(s)) => note.push_str(&format!(" ({x}): {s}")),
+        // With no copy of the output (no log could be made), there was nothing to look in.
+        (Some(x), None) if copied == Some(false) => note.push_str(&format!(" ({x}; output not copied)")),
+        (Some(x), None) => note.push_str(&format!(" ({x}; no SUMMARY line)")),
+        (None, Some(s)) => note.push_str(&format!(": {s}")),
+        (None, None) => {}
+    }
+    note
+}
+
+/// [`host_ended_root_step`] with the script's exit and `SUMMARY` line, as [`ending_note`] words them.
+#[allow(clippy::too_many_arguments)]
+pub fn host_ended_root_step_with(
+    c: &Connection,
+    id: i64,
+    host: &str,
+    ending: &str,
+    at_ms: u64,
+    now_ms: u64,
+    exit: Option<&str>,
+    summary: Option<&str>,
+    copied: Option<bool>,
+) -> Result<bool> {
+    if !matches!(ending, "ran" | "failed" | "declined") {
+        return Ok(false);
+    }
+    let note = ending_note(host, ending, at_ms, exit, summary, copied);
+    Ok(c.execute(
+        "UPDATE root_steps SET done_ms = ?2, done_by = ?3, done_note = ?4, host_ending = ?5 WHERE id = ?1 AND host = ?6 AND outcome IN ('root_step_waiting', 'unknown') AND done_ms IS NULL AND replaced_by IS NULL AND ?7 >= COALESCE(decided_ms, created_ms) - 300000",
+        params![id, now_ms as i64, format!("host:{host}"), note, ending, host, at_ms as i64],
     )? == 1)
 }
 
@@ -873,11 +1065,33 @@ pub fn settle_root_steps(c: &Connection, now_ms: u64, window_ms: u64) -> Result<
 }
 
 /// Steps still waiting for the approver after their window: expired, so the host is free again.
+/// And steps waiting for a deployment that ended without deploying (withdrawn, rejected, failed):
+/// closed, as they could never be approved (step 60 kept waiting after deployment 261 was
+/// withdrawn).
 pub fn expire_root_steps(c: &Connection, now_ms: u64, window_ms: u64) -> Result<usize> {
-    Ok(c.execute(
+    let a = c.execute(
         "UPDATE root_steps SET state = 'finished', outcome = 'expired', message = 'Not approved within its 24 hours.', finished_ms = ?1 WHERE state = 'waiting_approval' AND created_ms + ?2 <= ?1",
         params![now_ms as i64, window_ms as i64],
-    )?)
+    )?;
+    // Not for one superseded while the deploy approved over it is still queued: withdrawing that
+    // one brings it back.
+    let b = c.execute(
+        "UPDATE root_steps SET state = 'finished', outcome = 'closed', finished_ms = ?1, \
+         message = 'Closed by itself: deployment ' || after_deployment || COALESCE((SELECT ' ended ' || COALESCE(outcome, 'without an outcome') FROM deployments d WHERE d.id = root_steps.after_deployment), ' is gone') || ', without deploying, so this step could never be approved. The project asks again if it still needs it.' \
+         WHERE state = 'waiting_approval' AND after_deployment IS NOT NULL AND NOT EXISTS (SELECT 1 FROM deployments d WHERE d.id = root_steps.after_deployment AND (d.state != 'finished' OR d.outcome IN ('deployed', 'unknown') \
+           OR (d.outcome = 'superseded' AND EXISTS (SELECT 1 FROM deployments n WHERE d.message = 'Replaced by deployment ' || n.id || ', which you approved.' AND n.state = 'queued'))))",
+        [now_ms as i64],
+    )?;
+    Ok(a + b)
+}
+
+/// The asker takes back its own root step while it waits for approval: withdrawing only stops a
+/// step, so no passkey. False unless `by` asked for it and it still waits.
+pub fn withdraw_root_step(c: &Connection, id: i64, by: &str, now_ms: u64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE root_steps SET state = 'finished', outcome = 'withdrawn', message = 'Withdrawn by ' || ?2 || ', who asked for it.', finished_ms = ?3 WHERE id = ?1 AND state = 'waiting_approval' AND requested_by = ?2",
+        params![id, by, now_ms as i64],
+    )? == 1)
 }
 
 /// A gated deployment's statement, prepared for the approver to sign. Only while it waits.
@@ -1205,7 +1419,7 @@ pub fn deployments_of(c: &Connection, projects: Option<&std::collections::BTreeS
 fn deployments_where(c: &Connection, id: Option<i64>, projects: Option<&std::collections::BTreeSet<String>>, limit: u32) -> Result<Vec<Deployment>> {
     let scope = projects.map(serde_json::to_string).transpose()?;
     let mut st = c.prepare(
-        "SELECT id, env, release, commit_id, artifact, hotfix, state, statement, outcome, message, requested_by, created_ms, finished_ms, build_id, decided_by, decided_ms, watch_seq
+        "SELECT id, env, release, commit_id, artifact, hotfix, state, statement, outcome, message, requested_by, created_ms, finished_ms, build_id, decided_by, decided_ms, watch_seq, why
          FROM deployments WHERE (?1 IS NULL OR id = ?1)
            AND (?3 IS NULL OR env IN (SELECT name FROM envs WHERE project IN (SELECT value FROM json_each(?3))))
          ORDER BY id DESC LIMIT ?2",
@@ -1229,6 +1443,7 @@ fn deployments_where(c: &Connection, id: Option<i64>, projects: Option<&std::col
             created_ms: r.get(11)?,
             finished_ms: r.get(12)?,
             seq: r.get(16)?,
+            why: r.get(17)?,
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1288,6 +1503,21 @@ pub struct Build {
     /// from before schema 20.
     pub sha256: Option<String>,
     pub files: Vec<gshank_core::FileHash>,
+    /// What defines passing (docs/cedar-releases.md §2): the check steps and the scripts their
+    /// `run` steps name, as one sha256. None for builds from before schema 27.
+    pub check_fp: Option<String>,
+    /// The project's check steps as the build ran them (docs/cedar-releases.md §1). None for
+    /// builds from before schema 28, from an older build host, or that ran none of them.
+    pub checks: Option<Vec<crate::build::CheckRun>>,
+    /// Root's signed build line as the build host sent it, its signature line, and this
+    /// server's check of the two: `verified (key <id>)` or `not verified: <why>`. None for a
+    /// build that came with no line. The line and signature stay in the database (part 2
+    /// reads them there), out of the API's build lists.
+    #[serde(skip_serializing)]
+    pub line: Option<String>,
+    #[serde(skip_serializing)]
+    pub line_sig: Option<String>,
+    pub line_check: Option<String>,
 }
 
 pub fn new_build(c: &Connection, project: &str, commit: &str, release: &str, by: &str, now_ms: u64) -> Result<i64> {
@@ -1355,6 +1585,19 @@ pub fn set_build_release_flags(c: &Connection, id: i64, migrations: Option<&str>
     Ok(())
 }
 
+/// What defines passing for the build (docs/cedar-releases.md §2).
+pub fn set_build_checks(c: &Connection, id: i64, check_fp: Option<&str>, checks: Option<&[crate::build::CheckRun]>) -> Result<()> {
+    let checks = checks.map(serde_json::to_string).transpose()?;
+    c.execute("UPDATE builds SET check_fp = ?2, checks = ?3 WHERE id = ?1", params![id, check_fp, checks])?;
+    Ok(())
+}
+
+/// Root's build line, its signature and this server's check of them.
+pub fn set_build_line(c: &Connection, id: i64, line: Option<&str>, sig: Option<&str>, check: Option<&str>) -> Result<()> {
+    c.execute("UPDATE builds SET line = ?2, line_sig = ?3, line_check = ?4 WHERE id = ?1", params![id, line, sig, check])?;
+    Ok(())
+}
+
 /// The stored artifact's sha256 and its files', the files as a JSON array.
 pub fn set_build_hashes(c: &Connection, id: i64, sha256: Option<&str>, files: &[gshank_core::FileHash]) -> Result<()> {
     let files = serde_json::to_string(files)?;
@@ -1410,7 +1653,7 @@ pub fn builds_of(c: &Connection, projects: Option<&std::collections::BTreeSet<St
 fn builds_where(c: &Connection, id: Option<i64>, projects: Option<&std::collections::BTreeSet<String>>, limit: u32) -> Result<Vec<Build>> {
     let scope = projects.map(serde_json::to_string).transpose()?;
     let mut st = c.prepare(
-        "SELECT id, project, commit_id, release, state, ok, artifact, glibc, message, requested_by, created_ms, finished_ms, toolchain, migrations, notes, fetch, started_ms, sha256, files
+        "SELECT id, project, commit_id, release, state, ok, artifact, glibc, message, requested_by, created_ms, finished_ms, toolchain, migrations, notes, fetch, started_ms, sha256, files, check_fp, checks, line, line_sig, line_check
          FROM builds WHERE (?1 IS NULL OR id = ?1) AND (?3 IS NULL OR project IN (SELECT value FROM json_each(?3)))
          ORDER BY id DESC LIMIT ?2",
     )?;
@@ -1436,6 +1679,12 @@ fn builds_where(c: &Connection, id: Option<i64>, projects: Option<&std::collecti
                 fetch: vec![],
                 sha256: r.get(17)?,
                 files: vec![],
+                check_fp: r.get(19)?,
+                // Written only by this server from a checked list: an unreadable one is shown as none.
+                checks: r.get::<_, Option<String>>(20)?.and_then(|t| serde_json::from_str(&t).ok()),
+                line: r.get(21)?,
+                line_sig: r.get(22)?,
+                line_check: r.get(23)?,
             },
             (r.get::<_, Option<String>>(14)?, r.get::<_, Option<String>>(15)?, r.get::<_, Option<String>>(18)?),
         ))
@@ -1534,6 +1783,50 @@ mod tests {
 
     fn step(c: &Connection, id: i64) -> RootStep {
         root_steps(c, Some(id), 1).unwrap().remove(0)
+    }
+
+    // A step that had run read "waiting" until someone pressed "I've run it".
+    #[test]
+    fn the_host_s_report_closes_a_step_with_its_ending() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(&d.path().join("g.db")).unwrap();
+        add_project(&c, "p", "git@x:p.git", 1, "alice").unwrap();
+        let now = gshank_core::time::now_ms();
+        let (ran, failed, declined, lost) =
+            (sent_step(&c, "h1", "root_step_waiting"), sent_step(&c, "h2", "root_step_waiting"), sent_step(&c, "h3", "root_step_waiting"), sent_step(&c, "h4", "unknown"));
+        assert!(!host_ended_root_step(&c, ran, "h9", "ran", now, now).unwrap(), "another host can't close it");
+        assert!(!host_ended_root_step(&c, ran, "h1", "shown", now, now).unwrap(), "shown doesn't close it");
+        assert!(host_ended_root_step(&c, ran, "h1", "ran", now, now).unwrap());
+        assert!(!host_ended_root_step(&c, ran, "h1", "failed", now, now).unwrap(), "once only");
+        assert!(host_ended_root_step(&c, failed, "h2", "failed", now, now).unwrap());
+        assert!(host_ended_root_step(&c, declined, "h3", "declined", now, now).unwrap());
+        assert!(host_ended_root_step(&c, lost, "h4", "ran", now, now).unwrap(), "a step whose delivery answer was lost");
+        let t = gshank_statement::format_time(0);
+        assert_eq!(ending_note("h1", "ran", 0, Some("exit 0"), Some("SUMMARY: OK \x1b[1mx"), None), format!("h1 reports it ran at {t} (exit 0): SUMMARY: OK [1mx"));
+        assert_eq!(ending_note("h1", "failed", 0, Some("exit 3"), None, None), format!("h1 reports it failed at {t} (exit 3; no SUMMARY line)"));
+        assert_eq!(
+            ending_note("h1", "ran", 0, Some("exit 0; bad"), Some("not one"), None),
+            format!("h1 reports it ran at {t}"),
+            "a bad exit or a line that isn't a SUMMARY is dropped"
+        );
+        assert_eq!(ending_note("h1", "ran", 0, None, None, None), format!("h1 reports it ran at {t}"), "an older host: as before");
+        assert_eq!(ending_note("h1", "ran", 0, Some("exit 0"), None, Some(false)), format!("h1 reports it ran at {t} (exit 0; output not copied)"));
+        assert_eq!(
+            ending_note("h1", "ran", 0, Some("exit 0"), Some("SUMMARYX: forged"), Some(true)),
+            format!("h1 reports it ran at {t} (exit 0; no SUMMARY line)"),
+            "SUMMARYX isn't one"
+        );
+        assert_eq!(
+            ending_note("h1", "ran", 0, Some("exit 0"), Some("SUMMARY: OK\u{e0041}\u{2028}x"), None),
+            format!("h1 reports it ran at {t} (exit 0): SUMMARY: OKx"),
+            "tag characters and separators go"
+        );
+        let r = step(&c, ran);
+        assert_eq!((r.status.as_str(), r.done_by.as_deref()), ("run", Some("host:h1")));
+        assert!(r.done_note.as_deref().unwrap().starts_with("h1 reports it ran at "), "{:?}", r.done_note);
+        assert_eq!(step(&c, failed).status, "failed_on_host");
+        assert_eq!(step(&c, declined).status, "declined_on_host");
+        assert_eq!(step(&c, lost).status, "run");
     }
 
     // If this failed, a root step its host can no longer run would still read "waiting" in

@@ -5,11 +5,13 @@
 //! - `check <env>`: the root-only checks before a deploy is accepted;
 //! - `apply <env> <folder> <seq>`: hand the deploy to `gshank-apply@<env>`;
 //! - from that unit: `preflight|install|health <env> <folder>`, `stop`, `start`, `timers`,
-//!   `snapshot|restore <env> <taken>` and `switch <env> <folder>`;
+//!   `snapshot|restore <env> <taken>` and `switch <env> <folder>` (for the receiver's user, only
+//!   from there and only for that deploy's releases: gate.rs);
 //! - for a module env, `module-restore <env> <seq>`, and `after-apply <env>` from the unit's
 //!   ExecStopPost (docs/module-envs.md);
 //! - `seal <env>`: root's copy, check, unpack and seal of a release; `unseal <env> <folder>`,
 //!   `prune <env>` and, for the move, `seal-existing <env>` (docs/sealed-releases.md);
+//! - `seed-applied <env>`: the operator's, at a receiver upgrade, in its hold (gate::Applied::seed);
 //! - `add-key` (the receiver's, with `{statement, approval}` on stdin), and the operator's own
 //!   `passkey-list` and `passkey-cancel <fingerprint>` (docs/passkey-add.md).
 
@@ -76,6 +78,30 @@ fn run(args: &[String]) -> Result<(), String> {
     if module && matches!(a.first(), Some(&("stop" | "start" | "switch"))) && gshank_receive::moduleenv::called_by_receiver(&System) {
         gshank_receive::moduleenv::request(&System, a[1], None, run_dir).map_err(|e| e.0)?;
     }
+    // Any other env (security audit 27 Dec, F1; gate.rs): the receiver's user reaches a deploy's
+    // verbs only from inside that env's deploy, and only for what root's request for it names.
+    let receiver = gshank_receive::moduleenv::called_by_receiver(&System);
+    let running = match a.as_slice() {
+        [verb, env, ..] if !module && receiver && gshank_receive::gate::DEPLOY_VERBS.contains(verb) => {
+            let e = settings.env(env).map_err(|e| e.0)?;
+            let r = gshank_receive::moduleenv::running(&System, env, run_dir).map_err(|e| e.0)?;
+            let (live, prev) = (gshank_receive::seal::live_name(&e.app_dir), previous().of(&e.app_dir, env));
+            let taken = gshank_receive::gate::taken_of(run_dir, env, 0);
+            gshank_receive::gate::deploy_verb_allowed(verb, a.get(2).copied(), &r, live.as_deref(), prev.as_deref(), taken).map_err(|e| e.0)?;
+            Some(r)
+        }
+        // Root files only for the deploy running, from inside it (audit F1, challenger M2).
+        ["root-install" | "root-restore", env, seq] if !module && receiver => {
+            let r = gshank_receive::moduleenv::running(&System, env, run_dir).map_err(|e| e.0)?;
+            if seq.parse::<u64>().ok() != Some(r.seq) {
+                return Err(format!("the deploy running for {env} is seq {}, not {seq}", r.seq));
+            }
+            Some(r)
+        }
+        _ => None,
+    };
+    let applied_dir = std::path::Path::new(BASE).join("applied");
+    let applied = gshank_receive::gate::Applied { dir: &applied_dir };
     let alert_dir = settings.alert_dir.clone().unwrap_or_else(|| "/var/lib/node_exporter/textfile-root".into());
     let keys = gshank_receive::addedkeys::Paths { settings: std::path::Path::new(SETTINGS), alert_dir: &alert_dir, run_dir, owner: 0 };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -166,6 +192,28 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        // The operator's, at each receiver upgrade: never the receiver's.
+        ["seed-applied", _] if receiver => Err("seed-applied is for the upgrade script, not the receiver".into()),
+        ["seed-applied", env] if module => Err(format!("{env} is a module env: it has no applied record")),
+        ["seed-applied", env] => {
+            helper::ignore_signals();
+            let _lock = helper::env_lock(env, run_dir).map_err(|e| e.0)?;
+            if !settings.env(env).map_err(|e| e.0)?.gated {
+                println!("seed-applied {env}: ungated, nothing to seed");
+                return Ok(());
+            }
+            // Inside the upgrade's hold: a deploy sealed but not yet applied would be refused.
+            let recv = System.by_name("gshank-recv").map_err(|e| e.0)?.ok_or("no gshank-recv account")?;
+            if let Some(pid) = gshank_receive::seal::process_of(recv.uid) {
+                return Err(format!("stop gshank-recv first: pid {pid} is still running"));
+            }
+            let highest = gshank_receive::seal::Sealed::load(&std::path::Path::new(BASE).join("sealed").join(format!("{env}.json"))).map_err(|e| e.0)?.highest;
+            match applied.seed(env, highest).map_err(|e| e.0)? {
+                Some(n) => println!("seed-applied {env}: seq {n}, the highest sealed"),
+                None => println!("seed-applied {env}: kept, seq {}", applied.last(env).map_err(|e| e.0)?),
+            }
+            Ok(())
+        }
         // The operator's, once per env when a machine moves to sealed releases: never the receiver's.
         ["seal-existing", _] if gshank_receive::moduleenv::called_by_receiver(&System) => Err("seal-existing is for the move script, not the receiver".into()),
         ["seal-existing", env] if !module => {
@@ -244,6 +292,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
             }
             let r = gshank_receive::snapshot::snapshot(&dir, &e.state, owner(e)?, taken).map_err(|e| e.0)?;
+            // For this deploy's restore, the only one it may ask for.
+            if let Some(run) = &running {
+                gshank_receive::gate::note_taken(run_dir, env, run.seq, r.taken).map_err(|e| e.0)?;
+            }
             println!("{}", r.taken);
             Ok(())
         }
@@ -260,6 +312,23 @@ fn run(args: &[String]) -> Result<(), String> {
             let _machine = helper::machine_lock(std::path::Path::new("/run/gshank-apply")).map_err(|e| e.0)?;
             if !module {
                 sealed(&settings, env, folder)?;
+                // The receiver's user starts only the release root sealed last, once (audit F1).
+                // Gated envs only: an ungated seal checks no seq order, so a forged huge seq
+                // there would lock out every later deploy.
+                if receiver && settings.env(env).map_err(|e| e.0)?.gated {
+                    let highest = gshank_receive::seal::Sealed::load(&std::path::Path::new(BASE).join("sealed").join(format!("{env}.json"))).map_err(|e| e.0)?.highest;
+                    let floor = gshank_receive::applyroot::Record::load(std::path::Path::new(APPLY_ROOT_RECORD)).map_err(|e| e.0)?.floor.get(*env).copied();
+                    let e = settings.env(env).map_err(|e| e.0)?;
+                    let kept = [gshank_receive::seal::live_name(&e.app_dir), previous().of(&e.app_dir, env)].iter().flatten().filter_map(|n| gshank_receive::seal::seq_of(n)).max().unwrap_or(0);
+                    gshank_receive::gate::apply_allowed(folder, seq, highest, applied.last(env).map_err(|e| e.0)?, floor, kept).map_err(|e| e.0)?;
+                    // A release whose root files differ waits for gshank-apply-root (challenger S1).
+                    let changed = gshank_receive::serve::root_changes(e, &e.app_dir.join("releases").join(folder), "").map_err(|e| e.0)?;
+                    if !changed.is_empty() {
+                        return Err(format!("{folder} changes {} root file(s); it waits for gshank-apply-root", changed.len()));
+                    }
+                }
+                // Noted first: a refusal below still uses the seq up (the server sends a new one).
+                applied.note(env, seq).map_err(|e| e.0)?;
             }
             helper::apply(&settings, env, folder, seq, std::path::Path::new("/run/gshank-apply")).map_err(|e| e.0)
         }
@@ -284,6 +353,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 r
             }
         }
-        _ => Err("usage: switch <env> <folder> | seal|prune|seal-existing <env> | unseal <env> <folder> | check <env> | preflight|install|health <env> <folder> | stop|start|timers <env> | snapshot|restore <env> <taken> | apply <env> <folder> <seq> | root-install|root-restore|module-restore <env> <seq> | after-apply <env>".into()),
+        _ => Err("usage: switch <env> <folder> | seal|prune|seal-existing|seed-applied <env> | unseal <env> <folder> | check <env> | preflight|install|health <env> <folder> | stop|start|timers <env> | snapshot|restore <env> <taken> | apply <env> <folder> <seq> | root-install|root-restore|module-restore <env> <seq> | after-apply <env>".into()),
     }
 }

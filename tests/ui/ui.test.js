@@ -174,7 +174,9 @@ async function waiting(w, vp, label, root) {
     const head = await box('.ap-head');
     const h1 = await box('.ap-head h1');
     const approve = page.locator('#approveBtn');
-    check(`${label} the summary line comes first`, h1 && head && h1.y <= head.y + 1);
+    // Whose it is comes first, then the summary line.
+    const lead = await page.evaluate(() => [...document.querySelector('.ap-head').children].slice(0, 2).map((e) => e.tagName.toLowerCase() + (e.className ? `.${e.className}` : '')));
+    check(`${label} the summary line comes first, after whose it is`, h1 && head && (lead[0] === 'h1' || (lead[0] === 'p.ap-for' && lead[1] === 'h1')), JSON.stringify(lead));
     check(`${label} says it waits for you`, await page.locator('.ap-head > .status').innerText().then((t) => t.includes('Waiting for you')));
     const at = await box('#approveBtn');
     check(`${label} Approve comes after the summary, flags, diffs and notes`, at.y >= head.y + head.height, JSON.stringify({ at, head }));
@@ -211,6 +213,15 @@ async function waiting(w, vp, label, root) {
     const fonts = await page.evaluate(() => [getComputedStyle(document.body).fontFamily, getComputedStyle(document.querySelector('.ap-head .mono')).fontFamily]);
     const [sans, mono] = process.env.GSHANK_UI_KIT ? ['Instrument Sans', 'JetBrains Mono'] : ['system-ui', 'ui-monospace'];
     check(`${label} uses the look's fonts`, fonts[0].includes(sans) && fonts[1].includes(mono), fonts.join(' / '));
+    // With no kit nothing defines themeReady, and plain.js alone keeps the light/dark switch working.
+    if (!process.env.GSHANK_UI_KIT) {
+      const before = await page.evaluate(() => [typeof window.themeReady, document.documentElement.dataset.theme]);
+      await page.click('[data-house-theme-toggle]');
+      const after = await page.evaluate(() => [document.documentElement.dataset.theme, document.querySelector('[data-house-theme-toggle]').getAttribute('aria-label')]);
+      check(`${label} with no kit, the theme switch works without themeReady`,
+        before[0] === 'undefined' && ['light', 'dark'].includes(after[0]) && after[0] !== before[1] && after[1] === `Switch to ${after[0] === 'dark' ? 'light' : 'dark'} theme`,
+        `${before.join(',')} -> ${after.join(',')}`);
+    }
     await ctx.close();
 
     // Scripts off: the page still says what is waiting, and what approving needs.
@@ -269,7 +280,8 @@ async function rootStep(w, vp, label) {
       check(`${label} Approve comes after the window`, order[0] < order[1] && order[1] < order[2], JSON.stringify(order));
     } else {
       check(`${label} the window is to the right of the step`, side.x >= panel.x + panel.width && Math.abs(side.y - panel.y) < 2, JSON.stringify({ panel, side }));
-      check(`${label} Approve is under the window`, act.y >= side.y + side.height && Math.abs(act.x - side.x) < 1, JSON.stringify({ side, act }));
+      // A root step's decision sits under its head, above the script.
+      check(`${label} Approve is above what runs as root`, act.y + act.height <= panel.y + 1, JSON.stringify({ act, panel }));
     }
     const approve = page.locator('#approveBtn');
     await approve.scrollIntoViewIfNeeded();

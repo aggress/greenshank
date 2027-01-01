@@ -146,6 +146,8 @@ pub async fn start(parent: Option<&Path>, port: u16) -> Result<Demo> {
         approver: APPROVER.into(),
         house_apps: None,
         theme_dir: None,
+        house_kit: None,
+        theme_names: Default::default(),
         every_session_projects: vec![],
     };
     let state = AppState {
@@ -153,6 +155,7 @@ pub async fn start(parent: Option<&Path>, port: u16) -> Result<Demo> {
         users: Arc::new(HashMap::new()),
         roles: Arc::new(BTreeMap::new()),
         root_grants: Arc::new(BTreeMap::new()),
+        build_reads: Arc::new(None),
         artifacts: Arc::new(artifacts),
         workers: crate::worker::Workers::idle(),
         transport: Arc::new(Machines(machines)),
@@ -229,7 +232,7 @@ impl Transport for Machines {
 struct DemoHost;
 
 impl BuildHost for DemoHost {
-    fn build(&self, _: i64, _: &str, _: &str, _: &str, _: &str, _: &TestSettings, _: &mut dyn FnMut(&str)) -> Result<Built> {
+    fn build(&self, _: i64, _: &str, _: &str, _: &str, _: &str, _: &TestSettings, _: Option<&[crate::line::Base]>, _: &mut dyn FnMut(&str)) -> Result<Built> {
         bail!("this is a demo: it builds nothing")
     }
     fn changes(&self, _deployment: i64, project: &str, _from: Option<&str>, _to: &str) -> Result<Changes> {
@@ -255,6 +258,7 @@ fn changes(project: &str) -> Changes {
             ]),
             deploy_diff: "diff --git a/deploy/health.sh b/deploy/health.sh\n--- a/deploy/health.sh\n+++ b/deploy/health.sh\n@@ -1,3 +1,5 @@\n #!/bin/sh\n set -eu\n curl -fsS http://127.0.0.1:8080/healthz\n+# The sign-in page must answer too, not only the health route.\n+curl -fsS http://127.0.0.1:8080/sign-in >/dev/null\n".into(),
             deploy_files: vec![("deploy/health.sh".into(), 2, 0)],
+            branches: Some(vec!["main".into()]),
             ..Changes::default()
         },
         "api" => Changes {
@@ -265,6 +269,8 @@ fn changes(project: &str) -> Changes {
                 ("0e9d7b3", "Fix the 503 on /healthz while the cache warms up"),
             ]),
             dependencies: vec![("serde_json".into(), "1.0.140".into(), "1.0.142".into()), ("tokio".into(), "1.47.0".into(), "1.48.1".into())],
+            // Built from a branch, so its approval shows "Not on main".
+            branches: Some(vec!["research/r259-momentum-delivery-notes-and-memory".into()]),
             ..Changes::default()
         },
         _ => Changes { commits: commits(&[("aa51c03", "Docs: a page on backups")]), ..Changes::default() },

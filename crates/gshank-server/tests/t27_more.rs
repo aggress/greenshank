@@ -175,6 +175,7 @@ fn dirs(root: &Path, zigbuild: Option<PathBuf>, zig: Option<PathBuf>) -> Dirs {
         toolchain: toolchain(),
         artifacts: root.join("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: std::collections::BTreeMap::new(),

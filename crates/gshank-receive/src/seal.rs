@@ -620,13 +620,30 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    /// A temp folder that opens up sealed (read-only) folders before it goes, so none is left in /tmp.
+    struct Tmp(tempfile::TempDir);
+    impl std::ops::Deref for Tmp {
+        type Target = tempfile::TempDir;
+        fn deref(&self) -> &tempfile::TempDir {
+            &self.0
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            remove_stale(self.0.path());
+        }
+    }
+    fn tmp() -> Tmp {
+        Tmp(tempfile::tempdir().unwrap())
+    }
+
     fn me() -> Owner {
         Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } }
     }
 
     /// `<tmp>/app/releases/v1` with a few files, an executable and a subfolder.
-    fn tree() -> (tempfile::TempDir, std::path::PathBuf) {
-        let t = tempfile::tempdir().unwrap();
+    fn tree() -> (Tmp, std::path::PathBuf) {
+        let t = tmp();
         let rel = t.path().join("app/releases/v1");
         std::fs::create_dir_all(rel.join("bin")).unwrap();
         std::fs::write(rel.join("bin/wiki"), "x").unwrap();
@@ -758,8 +775,8 @@ mod tests {
 
     /// An env `wiki` whose app folder has sealed releases `v1-1` … `v<n>-<n>` and `current`
     /// pointing at `live`.
-    fn releases(n: u64, live: &str) -> (tempfile::TempDir, crate::Settings) {
-        let t = tempfile::tempdir().unwrap();
+    fn releases(n: u64, live: &str) -> (Tmp, crate::Settings) {
+        let t = tmp();
         let app = t.path().join("app");
         for i in 1..=n {
             let r = app.join(format!("releases/v{i}-{i}"));
@@ -909,7 +926,7 @@ mod tests {
     #[test]
     fn seal_release_checks_unpacks_seals_and_records() {
         use gshank_statement::{Deploy, Statement};
-        let t = tempfile::tempdir().unwrap();
+        let t = tmp();
         let app = t.path().join("app");
         std::fs::create_dir_all(app.join("releases")).unwrap();
         for d in [&app, &app.join("releases")] {

@@ -10,6 +10,7 @@ pub mod apply;
 pub mod applyroot;
 pub mod buildinfo;
 pub mod checks;
+pub mod gate;
 pub mod helper;
 pub mod hookcmd;
 pub mod modulecheck;

@@ -539,6 +539,8 @@ pub fn unit_check_journal(acc: &dyn Accounts, unit: &str, show: &str, allowed: &
         "IPAddressDeny",
         "InaccessiblePaths",
         "RestrictAddressFamilies",
+        "RefuseManualStart",
+        "RefuseManualStop",
     ];
     let mut f: HashMap<&str, &str> = HashMap::new();
     for k in DECIDING {
@@ -558,6 +560,13 @@ pub fn unit_check_journal(acc: &dyn Accounts, unit: &str, show: &str, allowed: &
     }
     if f.get("NoNewPrivileges").copied() != Some("yes") {
         return refuse("must set NoNewPrivileges=yes".into());
+    }
+    // A deploy stops and restarts each listed service itself: a unit that refuses that would
+    // fail a deploy half way, after the stop.
+    for k in ["RefuseManualStart", "RefuseManualStop"] {
+        if f.get(k).copied() == Some("yes") {
+            return refuse(format!("sets {k}=yes, but a deploy stops and starts it by hand"));
+        }
     }
     // The journal reader's unit keeps its network to 127.0.0.1 and can't reach the resolver or
     // D-Bus (docs/journal-exception.md, "The change" 4): a release that widened it could ship
@@ -1387,6 +1396,8 @@ mod tests {
         let base = ui();
         for (k, v, why) in [
             ("NoNewPrivileges", "no", "NoNewPrivileges"),
+            ("RefuseManualStop", "yes", "RefuseManualStop=yes"),
+            ("RefuseManualStart", "yes", "RefuseManualStart=yes"),
             ("User", "alice", "sudo"),
             ("User", "root", "uid 0"),
             ("User", "", "runs as root"),

@@ -712,18 +712,18 @@ mod tests {
         }
     }
 
-    fn db() -> Connection {
+    /// A database in a temp folder; keep the folder alive as long as the connection.
+    fn db() -> (tempfile::TempDir, Connection) {
         let d = tempfile::tempdir().unwrap();
         let c = crate::db::open(&d.path().join("g.db")).unwrap();
-        std::mem::forget(d);
-        c
+        (d, c)
     }
 
     const H: u64 = 60 * 60 * 1000;
 
     #[test]
     fn a_request_expires_after_24_hours_and_can_be_asked_again() {
-        let mut c = db();
+        let (_d, mut c) = db();
         let k = checked(1, ZERO, 1);
         let (code, r) = create(&mut c, 0, 0, &k, |_| Ok(Ok(()))).unwrap().unwrap();
         assert_eq!((code, r.state.as_str()), (201, "waiting_approval"));
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn approve_raises_latest_once_and_a_second_approval_is_refused() {
-        let mut c = db();
+        let (_d, mut c) = db();
         let (_, r) = create(&mut c, 0, 0, &checked(1, ZERO, 1), |_| Ok(Ok(()))).unwrap().unwrap();
         let a = approve(&mut c, r.id, H, 0, ZERO, "{\"x\":1}", "r").unwrap().unwrap();
         assert_eq!((a.state.as_str(), a.assertion.as_deref()), ("approved", Some("{\"x\":1}")));
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn the_hold_supersedes_what_waits_and_refuses_approval() {
-        let mut c = db();
+        let (_d, mut c) = db();
         let (_, r) = create(&mut c, 0, 0, &checked(1, ZERO, 1), |_| Ok(Ok(()))).unwrap().unwrap();
         set_hold(&mut c).unwrap();
         assert_eq!(request(&c, r.id, 1).unwrap().unwrap().state, "superseded");
@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn the_table_rules_refuse_with_400_and_the_rate_limit_counts() {
-        let mut c = db();
+        let (_d, mut c) = db();
         let e = create(&mut c, 0, 0, &checked(1, ZERO, 1), |_| Ok(Err("bad table".into()))).unwrap().unwrap_err();
         assert_eq!((e.status, e.body["error"].as_str()), (400, Some("bad table")));
         for i in 0..RATE_PER_HOUR {

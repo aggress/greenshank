@@ -328,7 +328,8 @@ pub(super) async fn mesh_home(State(w): State<Web>, h: HeaderMap) -> Response {
     let wait = waiting(&w).await;
     let Some(m) = settings(&w) else {
         let body = "<main><div class=\"house-head\"><div><h1 class=\"house-title\">Mesh</h1></div></div><p class=\"intro house-sub\">This server has no mesh peer table. It is set in the server's settings (<span class=\"mono\">[mesh]</span>), not from this page. <a href=\"/\">Back to the overview</a>.</p></main>";
-        return (StatusCode::NOT_FOUND, page(Nav { mesh: None, apps: w.cfg.house_apps.is_some(), kit: w.kit, demo: w.demo }, "Mesh", "mesh", wait, &who(&h), body)).into_response();
+        return (StatusCode::NOT_FOUND, page(Nav { mesh: None, apps: w.cfg.house_apps.is_some(), kit: w.kit(), demo: w.demo }, "Mesh", "mesh", wait, &who(&h), body))
+            .into_response();
     };
     let found = w.app.blocking(move |c| Ok((mesh::latest(c)?, mesh::hold(c)?, mesh::waiting(c, now_ms())?, mesh_creds(c, &m.keys.active())?))).await;
     let ((seq, sha), hold, waiting, creds) = match found {
@@ -336,31 +337,92 @@ pub(super) async fn mesh_home(State(w): State<Web>, h: HeaderMap) -> Response {
         Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     };
     let code = sha.as_deref().and_then(gshank_table::statement::unhex).map(|h| show::short_code_of(&h)).unwrap_or_default();
+    // While a table waits, it leads the page with its own number, code and button, and
+    // the live table is named with no code beside it, so the only code shown is the one to check.
+    // A hold supersedes every waiting request, so with one the page is the hold's (below).
+    // Everything the card shows and signs comes from one read of the request, still waiting.
+    let lead = match waiting.filter(|_| !hold) {
+        Some(r) => match load(&w, r.id).await {
+            Ok(Some(v)) if v.r.state == "waiting_approval" => Some(v),
+            Ok(_) => None,
+            Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        },
+        None => None,
+    };
+    if let Some(v) = lead {
+        let r = &v.r;
+        let id = r.id;
+        let mut body = format!(
+            "<main><div class=\"house-head\"><div><h1 class=\"house-title\">Mesh peer table</h1></div></div><section class=\"panel mesh-lead\" id=\"meshLead\" aria-labelledby=\"lead-h\"><div class=\"panel-body\"><h2 id=\"lead-h\">Table {} waits for your passkey</h2><p class=\"muted\">The mesh service asked for it at {}. It expires on {} at {}, 24 hours after.</p><p class=\"muted lead-code-l\">Table {}'s short code</p><p class=\"mono lead-code\">{}</p><p>Check this code matches the host's review screen before you approve.</p><p><a href=\"/m/{id}\">What changes from {}</a></p></div>",
+            r.seq,
+            time(r.created_ms as i64),
+            super::date(r.created_ms.saturating_add(mesh::EXPIRY_MS) as i64),
+            time(r.created_ms.saturating_add(mesh::EXPIRY_MS) as i64),
+            r.seq,
+            lead_code(&r.short_code),
+            if seq == 0 { "no table".to_string() } else { format!("table {seq}") }
+        );
+        if !v.floor_ok {
+            body.push_str("<div class=\"warn-box\">The server hasn't caught up to the last statement a retired key signed, so nothing can be approved yet.</div>");
+        } else if v.creds.is_empty() {
+            body.push_str("<div class=\"warn-box\">None of your passkeys is pinned on the mesh hosts ([mesh] keys), so this can't be approved here.</div>");
+        } else {
+            // The touch signs this request's statement, and the approval names this request and
+            // the table it follows: a newer request can't be approved from here (it is refused,
+            // and the page reloads). data-watch: an expired or cancelled one takes the card away.
+            let _ = write!(
+                body,
+                "<div class=\"actions panel\" id=\"actions\" data-watch=\"1\" data-challenge=\"{}\" data-reject-challenge=\"{}\" data-rpid=\"{}\" data-host=\"Greenshank\" data-creds=\"{}\" data-approve-url=\"/m/{id}/approve?prev={}\" data-reject-url=\"/m/{id}/reject\" data-state-url=\"/m/{id}/state\" data-ok-outcome=\"approved\"><div id=\"actBody\" tabindex=\"-1\"><button class=\"house-btn house-btn-primary w-full\" id=\"approveBtn\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span id=\"approveLabel\">Approve table {} with passkey</span></button></div><div class=\"row\"><button class=\"house-btn\" id=\"rejectBtn\">Reject</button></div><noscript><p class=\"warn-box\">Approving needs JavaScript and your passkey.</p></noscript><div class=\"expires\" id=\"expires\" aria-live=\"polite\"></div></div>",
+                passkey::challenge_for(&String::from_utf8_lossy(&v.r.statement)),
+                passkey::challenge_for(&mesh::reject_text(id, &v.r.statement_sha256)),
+                esc(&w.rp_id),
+                esc(&v.creds.join(",")),
+                esc(&v.r.prev),
+                r.seq
+            );
+        }
+        body.push_str("</section>");
+        let _ = write!(
+            body,
+            "<p class=\"muted lead-after\">{}</p>",
+            if seq == 0 { "The machines have no approved table yet.".to_string() } else { format!("The machines run table {seq} now.") }
+        );
+        body.push_str("</main>");
+        return page(mesh_nav(&w).await, "Mesh", "mesh", wait, &who(&h), &body).into_response();
+    }
     let mut body = format!(
         "<main><div class=\"house-head\"><div><h1 class=\"house-title\">Mesh peer table</h1></div></div><p class=\"intro house-sub\">The list of machines on the private mesh and the addresses each may use. Every new version of it waits here for your passkey; the machines take only versions you approved.</p><section class=\"panel\"><div class=\"panel-body\"><ul class=\"facts\"><li><span class=\"muted\">Latest you approved</span><span>{}</span></li><li><span class=\"muted\">Its short code, as the machines show it</span><span>{}</span></li></ul></div></section>",
         if seq == 0 { "None yet".to_string() } else { format!("Table {seq}") },
         if code.is_empty() { "<span class=\"muted\">None</span>".to_string() } else { mono(&code) }
     );
-    if let Some(r) = waiting {
-        let _ = write!(body, "<div class=\"block\"><a href=\"/m/{}\">Table {} waits for you</a>.</div>", r.id, r.seq);
-    }
     if hold {
-        let _ = write!(
-            body,
-            "<div class=\"warn-box\">Mesh requests are on hold after a restore. Before clearing it, check that every host's exported seq and statement match table {seq} above (your monitoring's mesh panel, or the mesh tool's <span class=\"mono\">status</span> on a host).</div>"
-        );
-        if !creds.is_empty() {
-            let _ = write!(
-                body,
-                "<div class=\"actions panel\" id=\"actions\" data-challenge=\"{}\" data-rpid=\"{}\" data-host=\"Greenshank\" data-creds=\"{}\" data-approve-url=\"/mesh/clear-hold?seq={seq}\" data-reject-url=\"\" data-state-url=\"/mesh/state\" data-ok-outcome=\"clear\"><div id=\"actBody\" tabindex=\"-1\"><button class=\"house-btn house-btn-primary w-full\" id=\"approveBtn\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span id=\"approveLabel\">Clear the hold with passkey</span></button></div><div class=\"row\"><button class=\"house-btn\" id=\"rejectBtn\" hidden>Reject</button></div><div class=\"expires\" id=\"expires\" aria-live=\"polite\"></div></div>",
-                passkey::challenge_for(&clear_hold_text(seq, sha.as_deref())),
-                esc(&w.rp_id),
-                esc(&creds.join(","))
-            );
-        }
+        hold_box(&mut body, &w, seq, sha.as_deref(), &creds);
     }
     body.push_str("</main>");
     page(mesh_nav(&w).await, "Mesh", "mesh", wait, &who(&h), &body).into_response()
+}
+
+/// A short code as two lines of four groups, so it never breaks mid-group.
+fn lead_code(code: &str) -> String {
+    let g: Vec<&str> = code.split('-').collect();
+    if g.len() == 8 { format!("{}-<br>{}", esc(&g[..4].join("-")), esc(&g[4..].join("-"))) } else { esc(code) }
+}
+
+/// The hold after a restore, and its clear button.
+fn hold_box(body: &mut String, w: &Web, seq: u64, sha: Option<&str>, creds: &[String]) {
+    let _ = write!(
+        body,
+        "<div class=\"warn-box\">Mesh requests are on hold after a restore. Before clearing it, check that every host's exported seq and statement match table {seq} above (your monitoring's mesh panel, or the mesh tool's <span class=\"mono\">status</span> on a host).</div>"
+    );
+    if !creds.is_empty() {
+        let _ = write!(
+            body,
+            "<div class=\"actions panel\" id=\"actions\" data-challenge=\"{}\" data-rpid=\"{}\" data-host=\"Greenshank\" data-creds=\"{}\" data-approve-url=\"/mesh/clear-hold?seq={seq}\" data-reject-url=\"\" data-state-url=\"/mesh/state\" data-ok-outcome=\"clear\"><div id=\"actBody\" tabindex=\"-1\"><button class=\"house-btn house-btn-primary w-full\" id=\"approveBtn\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span id=\"approveLabel\">Clear the hold with passkey</span></button></div><div class=\"row\"><button class=\"house-btn\" id=\"rejectBtn\" hidden>Reject</button></div><div class=\"expires\" id=\"expires\" aria-live=\"polite\"></div></div>",
+            passkey::challenge_for(&clear_hold_text(seq, sha)),
+            esc(&w.rp_id),
+            esc(&creds.join(","))
+        );
+    }
 }
 
 pub(super) async fn mesh_hold_state(State(w): State<Web>) -> Response {

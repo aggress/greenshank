@@ -40,9 +40,10 @@ a { color: var(--ink); text-underline-offset: 2px; }
 .cmd { display: flex; gap: 8px; align-items: stretch; margin: 8px 0 0; }
 .cmd .run-line { margin: 0; flex: 1; min-width: 0; }
 .cmd .copy { flex: none; min-width: 76px; }
+/* On a phone only a long command puts its button under it; a short one keeps the row. */
 @media (max-width: 35em) {
-  .cmd { flex-direction: column; align-items: flex-end; }
-  .cmd .run-line { align-self: stretch; }
+  .cmd.long { flex-direction: column; align-items: flex-end; }
+  .cmd.long .run-line { align-self: stretch; }
 }
 .num, time, .hash, .kv dd { font-variant-numeric: tabular-nums; }
 .nobr { white-space: nowrap; }
@@ -94,6 +95,8 @@ a { color: var(--ink); text-underline-offset: 2px; }
 .needs-item .house-prose-block { min-width: 0; overflow-wrap: anywhere; }
 .needs-item .house-actions { align-self: center; }
 .gs-tags { margin-top: 8px !important; }
+/* A root step's outcome carries whole sha256 sums, one unbroken word each: break them, or a phone scrolls sideways. */
+.done-line, .done-note { overflow-wrap: anywhere; min-width: 0; }
 .newer { font-size: 13px; color: var(--warn); margin: 6px 0 0; overflow-wrap: anywhere; }
 
 /* ---------- Machines ---------- */
@@ -176,6 +179,14 @@ a { color: var(--ink); text-underline-offset: 2px; }
 .ap-head .newer { margin: 0; }
 .ap-head > p { color: var(--ink-2); font-size: 14px; max-width: 72ch; }
 .ap-head > .block, .ap-head > .warn-box { grid-column: 1 / -1; }
+/* Whose it is, first and large; then what it does, in the project's own words. */
+.ap-head > .ap-for { font-size: 20px; font-weight: 700; color: var(--ink); margin: 0; letter-spacing: -0.01em; }
+.ap-head > .says { grid-column: 1 / -1; color: var(--ink); font-size: 16px; line-height: 1.45; max-width: 72ch; margin: 0; overflow-wrap: anywhere; }
+.ap-head > .says .says-who { font-weight: 600; }
+.ap-head > .says-none { padding: 10px 14px; border-radius: var(--radius-lg); background: var(--warn-soft); font-size: 14px; }
+/* A root step's decision sits under its head, above the script. */
+.decide { display: grid; gap: 12px; max-width: 560px; margin-bottom: 24px; }
+.decide > .actions { position: static; margin: 0; border: 0; border-radius: var(--radius-lg); background: var(--surface); }
 @media (max-width: 640px) {
   /* House rule: on phones the top bar is the bird, its chevron and two icon buttons;
      the name stays the link's accessible name (aria-label). */
@@ -195,7 +206,7 @@ a { color: var(--ink); text-underline-offset: 2px; }
 .ap-head > .block { background: var(--surface); border-radius: var(--radius-lg); padding: 18px 22px; font-size: 14px; }
 
 /* The flags: the kit's gate island (what to read before approving); "Routine" when nothing is. */
-.warn-box { padding: 14px 18px; border-radius: var(--radius-lg); background: var(--surface); border-left: 3px solid var(--warn); color: var(--ink); font-size: 14px; }
+.warn-box { padding: 14px 18px; border-radius: var(--radius-lg); background: var(--surface); border-left: 3px solid var(--warn); color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
 .warn-box > div + div { margin-top: 6px; }
 .warn-box b, .warn-box strong { font-weight: 600; }
 
@@ -325,7 +336,7 @@ table.kv td { padding: 8px 10px; border-top: 1px solid var(--line); vertical-ali
 }
 .panel > .log { margin: 10px 22px 18px; }
 .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
-.form-row input, .lock-form select {
+.form-row input {
   min-height: 44px; padding: 0 12px; border: 1px solid var(--control-line); border-radius: var(--radius);
   background: var(--bg); color: var(--ink); font: inherit; min-width: 0;
 }
@@ -338,15 +349,17 @@ table.kv td { padding: 8px 10px; border-top: 1px solid var(--line); vertical-ali
 .form-row input { flex: 1 1 220px; }
 .form-row.col input { flex: none; }
 .form-label { font-size: 13px; color: var(--ink-2); margin-top: 4px; }
-.lock-form select { padding: 0 10px; }
+/* The kit's .house-drop and .house-select draw both drop-downs (from the kit's v3.4.0). This look, at the
+   lowest specificity, is only for a kit without them (the fallback theme, the plain page). */
+:where(.lock-form, .gs-filter) select {
+  min-height: 44px; padding: 0 10px; border: 1px solid var(--control-line); border-radius: var(--radius);
+  background: var(--bg); color: var(--ink); font: inherit; min-width: 0; max-width: 100%;
+}
 /* The project filter at the top of Builds and Deploys. */
 .gs-filter { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 18px; }
 .gs-filter .for { font-size: 13px; font-weight: 500; color: var(--ink-2); }
-.gs-filter select {
-  min-height: var(--control-h); padding: 0 10px; border: 1px solid var(--control-line); border-radius: var(--radius);
-  background: var(--bg); color: var(--ink); font: inherit; min-width: 0; max-width: 100%;
-}
-@media (max-width: 53.75em) { .gs-filter select { font-size: max(16px, 1em); flex: 1 1 auto; } }
+.gs-filter .house-drop { min-width: 0; max-width: 100%; }
+@media (max-width: 53.75em) { .gs-filter select { font-size: max(16px, 1em); } .gs-filter .house-drop { flex: 1 1 auto; } }
 .sign { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
 
 /* ---------- Narrower screens ---------- */
@@ -477,3 +490,11 @@ code.sha { display: block; font-size: 13px; color: var(--ink-2); overflow-wrap: 
 /* ---------- gshank-server demo: a bar under the top bar on every page ---------- */
 .demo-bar { background: var(--warn-soft); color: var(--ink); border-bottom: 1px solid var(--line); font-size: 13.5px; line-height: 1.4; padding: 8px 20px; text-align: center; }
 .demo-bar strong { color: var(--warn); font-weight: 650; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; margin-right: 8px; }
+
+/* A waiting mesh table leads /mesh. */
+.mesh-lead { border-left: 3px solid var(--warn); }
+.mesh-lead h2 { margin: 6px 0 4px; font-size: 18px; }
+.mesh-lead p { margin: 6px 0; font-size: 14px; }
+.lead-code-l { margin-top: 14px !important; }
+.lead-code { font-size: 16px !important; font-weight: 600; line-height: 1.5; }
+.lead-after { margin: 0 4px; font-size: 13px; }

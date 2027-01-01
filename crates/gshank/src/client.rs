@@ -136,13 +136,25 @@ pub fn show(v: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     };
-    s.chars().filter(|c| (!c.is_control() || *c == '\n') && !is_bidi(*c)).map(|c| if matches!(c, '\u{2028}' | '\u{2029}') { '\n' } else { c }).collect()
+    // Line and paragraph separators become line breaks; then every character the shared list
+    // marks invisible goes (tag characters can carry hidden text to an agent reading this).
+    s.chars().map(|c| if matches!(c, '\u{2028}' | '\u{2029}') { '\n' } else { c }).filter(|c| *c == '\n' || !gshank_core::text::is_invisible(*c)).collect()
 }
 
 /// Unicode's invisible direction controls, which can make a line read in a different order
 /// from the bytes (U+061C, U+200E/F, U+202A–U+202E, U+2066–U+2069).
 fn is_bidi(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A JSON value as one line, safe to print: DEL, C1 controls, bidi controls and the line and paragraph
+/// separators (which serde_json leaves raw) escaped as `\uXXXX`. They only occur inside strings, so the
+/// parsed value is unchanged, and nothing a record holds (a build log, say) can rewrite the terminal.
+pub fn json_line(v: &Value) -> String {
+    v.to_string()
+        .chars()
+        .map(|c| if matches!(c, '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}') || is_bidi(c) { format!("\\u{:04x}", u32::from(c)) } else { c.to_string() })
+        .collect()
 }
 
 /// Text from the server for one line of output (a row, a cell, a message): as [`show`], with
@@ -162,6 +174,22 @@ mod tests {
     use serde_json::json;
     use std::io::{Read, Write};
     use std::thread;
+
+    #[test]
+    fn show_drops_every_invisible_character_and_keeps_line_breaks() {
+        // Tag characters (hidden text for an agent), the Arabic letter mark, a soft hyphen and an
+        // inhibit-swapping mark: all gone. Separators become line breaks.
+        let v = json!("SUMMARY: OK\u{e0049}\u{e0067}\u{061c} a\u{00ad}b\u{206a}c\u{2028}d\ne\u{1b}[2J");
+        assert_eq!(show(&v), "SUMMARY: OK abc\nd\ne[2J");
+    }
+
+    #[test]
+    fn json_line_escapes_what_could_rewrite_the_terminal_and_keeps_the_value() {
+        let v = serde_json::json!([{ "message": "a\u{202E}b\u{9b}2J\u{7f}\u{2028}c\u{1b}[0m", "id": 1 }]);
+        let out = json_line(&v);
+        assert!(!out.chars().any(|c| matches!(c, '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{1b}') || is_bidi(c)), "{out}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), v);
+    }
 
     /// A connection that reads our request (captured) and answers with one fixed reply.
     fn scripted(status: &str, body: &str) -> (UnixStream, std::sync::Arc<std::sync::Mutex<String>>) {

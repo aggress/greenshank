@@ -44,6 +44,7 @@ fn start(me_as: &str) -> Server {
     let db = d.path().join("g.db");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: db.clone(),

@@ -1,0 +1,55 @@
+# /etc/systemd/system/gshank-sign@.service: root's build line for one release build, instance = the
+# build's tag (crate::line). Started only by the server (user gshank), at the build's end and before
+# its clean, through 50-greenshank.rules, which allows the start verb alone. Make the key first:
+# `gshank-server seal keygen /etc/greenshank/build-line.key` (root 0600; prints only the public key). A oneshot:
+# the server's `systemctl start` waits for it.
+# As root, with no capability but CAP_CHOWN (its files in sealed/ are root:gshank): it replays the
+# build from root's copies in sealed/<tag>/ (each step's job derived as the build derives it, from
+# the server's claims in builds/<tag>/line-request.json and root's build-host.toml, and compared
+# byte for byte with what ran), and writes sealed/<tag>/line, line.sig and checks.json, or nothing.
+# It runs no job and no program of the project's.
+[Unit]
+Description=Greenshank build line %i
+CollectMode=inactive-or-failed
+StartLimitIntervalSec=0
+RequiresMountsFor=/services/greenshank/disk
+
+[Service]
+Type=oneshot
+Slice=greenshank.slice
+ExecStart=/services/greenshank/bin/gshank-server seal sign %i
+# The key: root's 0600 file, handed in here alone. Every job unit has it in InaccessiblePaths=.
+LoadCredential=build-line-key:/etc/greenshank/build-line.key
+# The replay reads the artifact once and hashes it: well within this.
+TimeoutStartSec=15min
+MemoryMax=4G
+MemorySwapMax=0
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=
+NoNewPrivileges=yes
+# It writes only in sealed/ (its files, its scratch, and the lock's own folder); everything else,
+# the build's folders included, it reads.
+ProtectSystem=strict
+ReadWritePaths=/services/greenshank/disk/sealed
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+TemporaryFileSystem=/run
+InaccessiblePaths=-/var/snap
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+UMask=0077

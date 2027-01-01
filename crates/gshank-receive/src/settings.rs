@@ -55,6 +55,14 @@ pub struct RootKeys {
     /// project (the screen says so). Root's own list: the server and its accounts can't widen it.
     #[serde(default)]
     pub projects: Option<Vec<String>>,
+    /// Where each step's output is kept: a folder directly under /var/log. Default
+    /// [`crate::rootstep::LOG_DIR`].
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    /// A group that may read the kept output: the folder is then root:<group> 0750 and each log
+    /// root:<group> 0640. Without it, root's alone (0700, 0600).
+    #[serde(default)]
+    pub log_group: Option<String>,
 }
 
 impl RootKeys {
@@ -789,6 +797,16 @@ impl Settings {
                 if ps.iter().collect::<std::collections::BTreeSet<_>>().len() != ps.len() {
                     return refuse("envs.toml: [root]: projects names one twice");
                 }
+            }
+            if let Some(d) = &r.log_dir
+                && !d.strip_prefix("/var/log/").is_some_and(crate::privileged::plain_name)
+            {
+                return refuse(format!("envs.toml: [root]: log_dir {d:?} must be a folder directly under /var/log, with a plain name"));
+            }
+            if let Some(g) = &r.log_group
+                && !crate::privileged::plain_name(g)
+            {
+                return refuse(format!("envs.toml: [root]: log_group {g:?} isn't a plain group name"));
             }
         }
         // One journal reader per host (docs/journal-exception.md).

@@ -197,6 +197,7 @@ fn dirs(root: &Path) -> Dirs {
         toolchain: toolchain(),
         artifacts: root.join("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: std::collections::BTreeMap::new(),
@@ -325,6 +326,390 @@ fn files_of(d: &Dirs, artifact: &str) -> Vec<(String, Vec<u8>)> {
             (p, v)
         })
         .collect()
+}
+
+#[test]
+fn a_build_records_what_defines_passing() {
+    use sha2::{Digest, Sha256};
+    let t = tempfile::tempdir().unwrap();
+    let (repo, _) = repo(t.path());
+    let toml = "[build]\nsteps = [{ fmt = \"check\" }, { run = \"bash scripts/check.sh --all\" }, { run = \"tools/gone.py\" }]\n\n[release]\nbinaries = [\"hello\"]\n";
+    std::fs::write(repo.join("gshank.toml"), toml).unwrap();
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    std::fs::write(repo.join("scripts/check.sh"), "exit 0\n").unwrap();
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-qm", "checks"]);
+    let c1 = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let d = dirs(t.path());
+    let url = repo.display().to_string();
+    let a = release_build(&Direct, &d, 1, "hello", &url, &c1, "v1", &TestSettings::default(), |_| {}).unwrap();
+    let steps = gshank_core::Config::parse(toml).unwrap().steps;
+    let sha = |b: &[u8]| Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let want = gshank_core::check_fingerprint(
+        &gshank_core::steps_hash(&steps),
+        &[("scripts/check.sh".into(), format!("file {}", sha(b"exit 0\n"))), ("tools/gone.py".into(), "absent".into())],
+    );
+    assert_eq!(a.check_fp.as_deref(), Some(want.as_str()));
+    // The script's body is part of it: `exit 0` in place of a real check is a new fingerprint.
+    std::fs::write(repo.join("scripts/check.sh"), "true\n").unwrap();
+    git_cmd(&repo, &["commit", "-qam", "weaker"]);
+    let c2 = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let b = release_build(&Direct, &d, 2, "hello", &url, &c2, "v2", &TestSettings::default(), |_| {}).unwrap();
+    assert!(b.check_fp.is_some() && b.check_fp != a.check_fp, "{:?} {:?}", a.check_fp, b.check_fp);
+    // A script reached through a link: its target could change unseen, so no fingerprint.
+    std::fs::rename(repo.join("scripts/check.sh"), repo.join("scripts/real.sh")).unwrap();
+    std::os::unix::fs::symlink("real.sh", repo.join("scripts/check.sh")).unwrap();
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-qm", "linked"]);
+    let c3 = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let l = release_build(&Direct, &d, 3, "hello", &url, &c3, "v3", &TestSettings::default(), |_| {}).unwrap();
+    assert_eq!(l.check_fp, None);
+}
+
+#[test]
+fn a_release_build_runs_the_projects_own_checks() {
+    let t = tempfile::tempdir().unwrap();
+    let (repo, _) = repo(t.path());
+    let toml = r#"[build]
+steps = [
+  { run = "test \"$GSHANK_RELEASE\" = v1 && test -f gshank.toml" },
+  { run = "exit 3" },
+  { run = "echo changed > shipped.txt" },
+  { test = "nextest" },
+  { deny = "check" },
+  { run = "sleep 30", timeout = 1 },
+  { cargo = "check" },
+  { test = "nextest", env = { OWN_TEST = "1" } },
+  { test = "nextest", args = ["--profile", "ci"] },
+  { run = "true", env = { RUSTC_WRAPPER = "/bin/false" } },
+  { run = "true", timeout = 7200 },
+  { run = "true", env = { RUSTFLAGS = "-D warnings" } },
+  { run = """
+echo a\
+""" },
+  { run = "cargo metadata --format-version 1 --locked >/dev/null" },
+]
+
+[release]
+binaries = ["hello"]
+include = ["shipped.txt"]
+"#;
+    std::fs::write(repo.join("gshank.toml"), toml).unwrap();
+    std::fs::write(repo.join("shipped.txt"), "as committed\n").unwrap();
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-qm", "own checks"]);
+    let c = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let d = dirs(t.path());
+    // A failing or refused check doesn't fail the build: it is recorded, and the release asks.
+    let b = release_build(&Direct, &d, 1, "hello", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {}).unwrap();
+    let got: Vec<(String, String)> = b.checks.clone().unwrap().into_iter().map(|r| (r.step, r.result)).collect();
+    let res = |i: usize| got[i].1.as_str();
+    assert_eq!(got.len(), 14, "{got:?}");
+    assert_eq!([res(0), res(1), res(2)], ["passed", "failed", "passed"], "{got:?}");
+    assert!(res(3).starts_with("covered: ") && res(3).contains("not debug"), "{got:?}");
+    assert!(res(4).starts_with("not run: ") && res(4).contains("no cargo deny"), "{got:?}");
+    assert_eq!(res(5), "timed out", "{got:?}");
+    assert_eq!(res(6), "passed", "cargo check, offline with the vendored crates: {got:?}");
+    // The env needs the tests run again: a debug cargo test, with it set.
+    assert_eq!(res(7), "passed", "{got:?}");
+    assert!(res(8).starts_with("not run: ") && res(8).contains("no cargo-nextest"), "{got:?}");
+    assert!(res(9).starts_with("not run: ") && res(9).contains("RUSTC_WRAPPER"), "{got:?}");
+    assert!(res(10).starts_with("not run: ") && res(10).contains("3600"), "{got:?}");
+    assert_eq!(res(11), "passed", "{got:?}");
+    // A command over lines is recorded on one.
+    assert!(!got[12].0.chars().any(char::is_control) && res(12) == "passed", "{got:?}");
+    // A run step's own cargo sees the vendored crates through CARGO_HOME.
+    assert_eq!(res(13), "passed", "{got:?}");
+    // A check runs in its own copy: what it writes never ships.
+    let shipped = files_of(&d, &b.artifact).into_iter().find(|(p, _)| p.ends_with("shipped.txt")).expect("shipped.txt ships");
+    assert_eq!(shipped.1, b"as committed\n");
+}
+
+/// A stand-in program at `dir/name`, executable.
+fn stand_in(dir: &Path, name: &str, text: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, text).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// A release of the `hello` repo with `steps` and `files` committed, built.
+fn own_build(t: &Path, d: &Dirs, id: i64, steps: &str, files: &[(&str, &str)]) -> Result<Built> {
+    let root = t.join(format!("repo-{id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let (repo, _) = self::repo(&root);
+    std::fs::write(repo.join("gshank.toml"), format!("[build]\nsteps = [\n{steps}\n]\n\n[release]\nbinaries = [\"hello\"]\ninclude = [\"shipped.txt\"]\n")).unwrap();
+    std::fs::write(repo.join("shipped.txt"), "as committed\n").unwrap();
+    for (f, text) in files {
+        if let Some(dir) = Path::new(f).parent() {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    git_cmd(&repo, &["add", "-A"]);
+    git_cmd(&repo, &["commit", "-qm", "own checks"]);
+    let c = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    release_build(&Direct, d, id, "hello", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {})
+}
+
+/// Its recorded checks.
+fn own_checks(t: &Path, d: &Dirs, id: i64, steps: &str, files: &[(&str, &str)]) -> Vec<(String, String)> {
+    own_build(t, d, id, steps, files).unwrap().checks.unwrap().into_iter().map(|r| (r.step, r.result)).collect()
+}
+
+/// cargo-deny's stand-in: the fetch makes a database; root's check (with the owner's
+/// --config) passes; the project's own must be offline, every member, on the export's
+/// manifest, see the copied database and the vendored source, and fails only when its
+/// deny.toml says so. It writes into its folder, which must never reach the release.
+const DENY_STAND_IN: &str = r#"#!/bin/sh
+case " $* " in *" fetch db"*) mkdir -p "$CARGO_HOME/advisory-dbs/db" && echo x > "$CARGO_HOME/advisory-dbs/db/a"; exit 0;; esac
+case " $* " in *" --config "*) exit 0;; esac
+echo "own deny: $*"
+case " $* " in *" --frozen --workspace check "*) ;; *) echo "not offline, or not every member"; exit 5;; esac
+case " $* " in *"/export/src/Cargo.toml "*) ;; *) echo "not the export"; exit 4;; esac
+test -f "$CARGO_HOME/advisory-dbs/db/a" || { echo "no database"; exit 6; }
+grep -q gshank-vendored "$CARGO_HOME/config.toml" || { echo "no vendored source"; exit 7; }
+test -f deny.toml || { echo "not in the project's tree"; exit 8; }
+grep -q slow deny.toml && sleep 30
+echo changed > shipped.txt 2>/dev/null
+if grep -q fail deny.toml; then echo "licenses FAILED"; exit 1; fi
+echo "advisories ok, bans ok, licenses ok, sources ok"
+"#;
+
+fn deny_dirs(t: &Path, program: Option<PathBuf>) -> Dirs {
+    let policy = t.join("owner-deny.toml");
+    std::fs::write(&policy, "[advisories]\n").unwrap();
+    let mut d = dirs(t);
+    d.deny = Some((program.unwrap_or_else(|| stand_in(&t.join("bin"), "cargo-deny", DENY_STAND_IN)), policy));
+    d
+}
+
+/// A `deny` check step runs the project's own cargo deny, offline, on every member of
+/// the export (which no check step can write), with this build's copy of the advisory
+/// database and the vendored crates; it passes or fails by its deny.toml.
+#[test]
+fn a_release_build_runs_the_projects_own_cargo_deny() {
+    let t = tempfile::tempdir().unwrap();
+    let d = deny_dirs(t.path(), None);
+    let deny = r#"{ deny = "check" }"#;
+    let got = own_checks(t.path(), &d, 1, deny, &[("deny.toml", "# all fine\n")]);
+    assert_eq!(got, vec![("cargo deny".to_string(), "passed".to_string())]);
+    let got = own_checks(t.path(), &d, 2, deny, &[("deny.toml", "# fail\n")]);
+    assert_eq!(got, vec![("cargo deny".to_string(), "failed".to_string())]);
+    // No policy of its own: cargo deny's lax defaults would pass it.
+    let got = own_checks(t.path(), &d, 3, deny, &[]);
+    assert!(got[0].1.starts_with("not run: ") && got[0].1.contains("no deny.toml"), "{got:?}");
+    // Too slow.
+    let got = own_checks(t.path(), &d, 4, r#"{ deny = "check", timeout = 1 }"#, &[("deny.toml", "# slow\n")]);
+    assert_eq!(got[0].1, "timed out", "{got:?}");
+    // The program gone: not a pass.
+    let d = deny_dirs(t.path(), Some(t.path().join("nowhere/cargo-deny")));
+    // Root's own cargo deny runs first with the same program, so the build stops there.
+    assert!(own_build(t.path(), &d, 5, deny, &[("deny.toml", "# all fine\n")]).is_err(), "no pass without the program");
+}
+
+/// cargo-nextest's stand-in: offline, locked, every member, failing when no test runs, test
+/// binaries run as themselves, threads from the build; passes or fails by its profile.
+const NEXTEST_STAND_IN: &str = r#"#!/bin/sh
+echo "nextest: $*"
+[ "$1 $2" = "nextest run" ] || exit 9
+for w in --offline --locked --workspace --no-tests=fail 'target.x86_64-unknown-linux-gnu.runner="/usr/bin/env"'; do
+  case " $* " in *" $w "*) ;; *) echo "missing $w"; exit 8;; esac
+done
+case " $* " in *" source.crates-io.replace-with="*) ;; *) exit 6;; esac
+[ -n "$NEXTEST_TEST_THREADS" ] || exit 4
+echo changed > shipped.txt
+case " $* " in *" --profile ci "*) exit 0;; *" --profile bad "*) exit 1;; *" --profile slow "*) sleep 30;; esac
+exit 5
+"#;
+
+/// A `test = "nextest"` step with args runs through the build host's cargo-nextest,
+/// offline, with its args; without one it is recorded `not run`.
+#[test]
+fn a_release_build_runs_nextest_with_the_steps_args() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = r#"{ test = "nextest", args = ["--profile", "ci"] },
+{ test = "nextest", args = ["--profile", "bad"] },
+{ test = "nextest", args = ["--profile", "slow"], timeout = 1 },
+{ test = "nextest", args = ["--no-run"] },
+{ test = "nextest", args = ["-E", "none()"] },
+{ test = "nextest", args = ["--manifest-path", "/elsewhere/Cargo.toml"] }"#;
+    let mut d = dirs(t.path());
+    let got = own_checks(t.path(), &d, 1, steps, &[]);
+    assert!(got[..3].iter().all(|(_, r)| r.starts_with("not run: ") && r.contains("no cargo-nextest")), "{got:?}");
+    d.nextest = Some(stand_in(&t.path().join("bin"), "cargo-nextest", NEXTEST_STAND_IN));
+    let built = own_build(t.path(), &d, 2, steps, &[]).unwrap();
+    let got: Vec<(String, String)> = built.checks.clone().unwrap().into_iter().map(|r| (r.step, r.result)).collect();
+    let res: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
+    assert_eq!(res[..3], ["passed", "failed", "timed out"], "{got:?}");
+    // Args that would choose what is tested, or where: refused, never run.
+    for r in &res[3..] {
+        assert!(r.starts_with("not run: ") && r.contains("isn't one a release build runs"), "{got:?}");
+    }
+    // What the checks wrote never ships.
+    let shipped = files_of(&d, &built.artifact).into_iter().find(|(p, _)| p.ends_with("shipped.txt")).expect("shipped.txt ships");
+    assert_eq!(shipped.1, b"as committed\n");
+    // The program gone: not a pass.
+    d.nextest = Some(t.path().join("nowhere/cargo-nextest"));
+    let got = own_checks(t.path(), &d, 3, r#"{ test = "nextest", args = ["--profile", "ci"] }"#, &[]);
+    assert_eq!(got[0].1, "failed", "{got:?}");
+}
+
+/// The same commit builds to the same artifact whether or not its deny and nextest checks ran
+/// and wrote files.
+#[test]
+fn own_deny_and_nextest_checks_leave_the_artifact_as_it_is() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = r#"{ deny = "check" }, { test = "nextest", args = ["--profile", "ci"] }"#;
+    let files = [("deny.toml", "# all fine\n")];
+    let mut d = deny_dirs(t.path(), None);
+    let a = own_build(t.path(), &d, 1, steps, &files).unwrap();
+    d.nextest = Some(stand_in(&t.path().join("bin"), "cargo-nextest", NEXTEST_STAND_IN));
+    let b = own_build(t.path(), &d, 2, steps, &files).unwrap();
+    let res: Vec<String> = b.checks.unwrap().into_iter().map(|r| r.result).collect();
+    assert_eq!(res, ["passed", "passed"]);
+    assert_eq!(a.artifact, b.artifact);
+}
+
+/// Where's the real cargo-nextest, if this machine has one (the build host's, or the user's).
+fn real_nextest() -> Option<PathBuf> {
+    ["/services/greenshank/bin/cargo-nextest"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin/cargo-nextest")))
+        .find(|p| p.is_file())
+}
+
+/// With the real cargo and nextest: a test binary "run" by a committed runner,
+/// or a filter that leaves nothing to run, never records a pass; the release's own tests
+/// don't take the runner either.
+#[test]
+fn a_committed_runner_or_an_empty_filter_never_passes() {
+    let Some(nextest) = real_nextest() else {
+        eprintln!("skipped: no cargo-nextest here");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let mut d = dirs(t.path());
+    d.nextest = Some(nextest);
+    let runner = ("./.cargo/config.toml", "[target.x86_64-unknown-linux-gnu]\nrunner = \"true\"\n[target.'cfg(all())']\nrunner = \"true\"\n");
+    // A test that fails only in the check step (its env), so the release's own tests pass.
+    let main = ("src/main.rs", "fn main() {}\n#[test]\nfn checked() { assert!(std::env::var(\"OWN_CHECK\").is_err()); }\n");
+    let step = r#"{ test = "nextest", args = ["--profile", "default"], env = { OWN_CHECK = "1" } }"#;
+    let got = own_checks(t.path(), &d, 1, step, &[runner, main]);
+    assert_eq!(got[0].1, "failed", "the runner `true` ran nothing: {got:?}");
+    // A profile whose filter matches no test.
+    let pass = ("src/main.rs", "fn main() {}\n#[test]\nfn fine() {}\n");
+    let filter = ("./.config/nextest.toml", "[profile.default]\ndefault-filter = \"none()\"\n");
+    let got = own_checks(t.path(), &d, 2, r#"{ test = "nextest", args = ["--profile", "default"] }"#, &[pass, filter]);
+    assert_eq!(got[0].1, "failed", "no test ran: {got:?}");
+    // The release's own cargo test runs the binaries itself too: a failing test fails the build.
+    let failing = ("src/main.rs", "fn main() {}\n#[test]\nfn broken() { panic!(\"broken\") }\n");
+    assert!(own_build(t.path(), &d, 3, r#"{ fmt = "check" }"#, &[runner, failing]).is_err(), "the runner `true` hid a failing test");
+}
+
+/// An `[alias]` in the project's cargo config for a step's subcommand makes the
+/// step `not run`.
+#[test]
+fn a_cargo_alias_for_a_checked_subcommand_is_not_run() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let got = own_checks(t.path(), &d, 1, r#"{ cargo = "check" }, { cargo = "clippy" }"#, &[("./.cargo/config.toml", "[alias]\nclippy = \"version\"\n")]);
+    assert_eq!(got[0].1, "passed", "{got:?}");
+    assert!(got[1].1.starts_with("not run: ") && got[1].1.contains("alias"), "{got:?}");
+}
+
+/// `deny.toml`, `.config/nextest.toml` and the cargo config define what a deny or
+/// nextest step passes, so they are in the fingerprint, present or absent.
+#[test]
+fn the_fingerprint_covers_the_deny_and_nextest_configs() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let steps = r#"{ deny = "check" }, { test = "nextest" }"#;
+    let fp = |id, files: &[(&str, &str)]| own_build(t.path(), &d, id, steps, files).unwrap().check_fp.unwrap();
+    let none = fp(1, &[]);
+    let deny = fp(2, &[("deny.toml", "[licenses]\n")]);
+    let deny2 = fp(3, &[("deny.toml", "[licenses]\nallow = []\n")]);
+    let nextest = fp(4, &[("./.config/nextest.toml", "[profile.default]\n")]);
+    let cargo = fp(5, &[("./.cargo/config.toml", "[alias]\n")]);
+    let all = [&none, &deny, &deny2, &nextest, &cargo];
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    // Without a deny or nextest step they don't count.
+    let only = |id, files: &[(&str, &str)]| own_build(t.path(), &d, id, r#"{ fmt = "check" }"#, files).unwrap().check_fp.unwrap();
+    assert_eq!(only(6, &[]), only(7, &[("deny.toml", "[licenses]\n")]));
+}
+
+#[test]
+fn release_json_check_steps_are_rechecked() {
+    use gshank_core::{Step, StepKind};
+    let st = |kind: StepKind, timeout_s: u64, env: &[(&str, &str)]| Step { kind, args: vec![], timeout_s, env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+    let ok = [st(StepKind::Fmt, 60, &[]), st(StepKind::Run("x".into()), 3600, &[("FOO_1", "y"), ("RUSTFLAGS", "-D warnings"), ("CARGO_TERM_COLOR", "never")])];
+    assert_eq!(own_step_refusals(&ok), vec![None, None]);
+    for bad in [
+        st(StepKind::Run("x".into()), 3601, &[]),
+        st(StepKind::Cargo("install".into()), 60, &[]),
+        st(StepKind::Run("a\0b".into()), 60, &[]),
+        st(StepKind::Run("x".into()), 60, &[("PATH", "/tmp")]),
+        st(StepKind::Run("x".into()), 60, &[("RUSTC_WRAPPER", "/tmp/w")]),
+        st(StepKind::Run("x".into()), 60, &[("CARGO_HOME", "/tmp")]),
+        st(StepKind::Run("x".into()), 60, &[("CARGO_TARGET_DIR", "/tmp")]),
+        st(StepKind::Run("x".into()), 60, &[("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "x")]),
+        st(StepKind::Run("x".into()), 60, &[("LD_PRELOAD", "/tmp/x.so")]),
+        st(StepKind::Run("x".into()), 60, &[("GSHANK_COMMIT", "0")]),
+        st(StepKind::Run("x".into()), 60, &[("A B", "0")]),
+        st(StepKind::Cargo("clippy".into()), 60, &[("CARGO_ALIAS_CLIPPY", "version")]),
+        st(StepKind::Test("nextest".into()), 60, &[("NEXTEST_PROFILE", "empty")]),
+    ] {
+        assert!(own_step_refusals(std::slice::from_ref(&bad))[0].is_some(), "{bad:?}");
+    }
+    assert!(own_step_refusals(&vec![st(StepKind::Fmt, 60, &[]); 41]).iter().all(Option::is_some));
+    // Only args that choose how hard, never what or where.
+    let args = |kind: StepKind, a: &[&str]| own_args_refusal(&kind, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let test = || StepKind::Test("nextest".into());
+    let clippy = || StepKind::Cargo("clippy".into());
+    for ok in [
+        args(test(), &["--features", "gshank/host-tests"]),
+        args(test(), &["--profile=ci", "-j", "8", "--retries", "2", "--no-fail-fast", "--release", "--all-features"]),
+        args(test(), &["--test-threads=4", "-F", "a,b", "--no-default-features"]),
+        args(clippy(), &["--all-targets", "--features", "gshank/host-tests", "--", "-D", "warnings"]),
+        args(clippy(), &["--", "-Dclippy::all", "-W", "clippy::pedantic"]),
+    ] {
+        assert_eq!(ok, None);
+    }
+    for bad in [
+        args(test(), &["--no-run"]),
+        args(test(), &["-E", "none()"]),
+        args(test(), &["--filterset", "none()"]),
+        args(test(), &["nothing_matches"]),
+        args(test(), &["--help"]),
+        args(test(), &["--manifest-path", "/x/Cargo.toml"]),
+        args(test(), &["-p", "one"]),
+        args(test(), &["--config", "x=1"]),
+        args(test(), &["--", "--list"]),
+        args(test(), &["--all-targets"]),
+        args(test(), &["-j", "0"]),
+        args(test(), &["--retries", "50"]),
+        args(test(), &["--profile"]),
+        args(test(), &["--features", "a;b"]),
+        args(clippy(), &["--", "--cap-lints", "allow"]),
+        args(clippy(), &["--manifest-path=/x/Cargo.toml"]),
+        args(StepKind::Cargo("build".into()), &["--target-dir", "/tmp"]),
+        args(StepKind::Fmt, &["--all"]),
+        args(StepKind::Deny, &["check"]),
+    ] {
+        assert!(bad.is_some());
+    }
+    assert!(own_step_refusals(&[Step { args: vec!["--no-run".into()], ..st(test(), 60, &[]) }])[0].is_some());
+    // The texts recorded are plain and short, and the build host's word is held to that.
+    let r = check_run(&"x\n".repeat(300), "passed");
+    assert!(plain_check(&r) && r.step.chars().count() == CHECK_TEXT_MAX + 1);
+    assert!(!plain_check(&CheckRun { step: "a\nb".into(), result: "passed".into() }));
 }
 
 #[test]
@@ -635,6 +1020,28 @@ fn changes_between_two_commits() {
 }
 
 #[test]
+fn changes_name_the_branches_holding_the_commit_main_first() {
+    let t = tempfile::tempdir().unwrap();
+    let (repo, c1) = repo(t.path());
+    git_cmd(&repo, &["checkout", "-qb", "research/x"]);
+    std::fs::write(repo.join("deploy/health.sh"), "echo branch\n").unwrap();
+    git_cmd(&repo, &["commit", "-qam", "on a branch"]);
+    let c2 = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    // A branch name that isn't plain text, and one past 200 characters, also holding c2: kept, made safe.
+    git_cmd(&repo, &["branch", "r\u{e9}sum\u{e9}", &c2]);
+    git_cmd(&repo, &["branch", &"x".repeat(240), &c2]);
+    git_cmd(&repo, &["checkout", "-q", "main"]);
+    let d = dirs(t.path());
+    release_build(&Direct, &d, 1, "hello", &repo.display().to_string(), &c2, "v1", &TestSettings::default(), |_| {}).unwrap();
+    // Built from a branch: main isn't among them.
+    let off = release_changes(&Direct, &d, 7, "hello", Some(&c1), &c2).unwrap();
+    assert_eq!(off.branches, Some(vec!["r?sum?".to_string(), "research/x".to_string(), "x".repeat(200)]));
+    // On main and on the branch: main comes first.
+    let on = release_changes(&Direct, &d, 8, "hello", None, &c1).unwrap();
+    assert_eq!(on.branches, Some(vec!["main".to_string(), "r?sum?".to_string(), "research/x".to_string(), "x".repeat(200)]));
+}
+
+#[test]
 fn changes_cover_every_shipped_file_but_not_the_rest() {
     let t = tempfile::tempdir().unwrap();
     let (repo, c1) = repo(t.path());
@@ -772,19 +1179,19 @@ fn job_json_is_never_written_through_a_planted_link() {
     std::fs::write(&victim, "untouched").unwrap();
     std::os::unix::fs::symlink(&victim, dir.join("job.json")).unwrap();
     let job = Job { who: Who::Build, action: Action::Clean { path: t.path().join("x") }, env: BTreeMap::new(), timeout_s: 5 };
-    assert!(write_job_json(&dir, &job, None).is_err(), "a link where job.json goes is refused");
+    assert!(write_job_json(&dir, &job).is_err(), "a link where job.json goes is refused");
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     // A dangling link is no better: the file is never created at its target.
     std::fs::remove_file(dir.join("job.json")).unwrap();
     std::os::unix::fs::symlink(t.path().join("made"), dir.join("job.json")).unwrap();
-    assert!(write_job_json(&dir, &job, None).is_err());
+    assert!(write_job_json(&dir, &job).is_err());
     assert!(std::fs::symlink_metadata(t.path().join("made")).is_err());
-    // The fresh folder is opened to the job only after job.json is in, 1770.
+    // The fresh folder is the server's alone; root's seal opens it to the job (crate::seal).
     use std::os::unix::fs::PermissionsExt;
     let fresh = t.path().join("fresh");
-    make_job_dir(&fresh, &job, None).unwrap();
-    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777, 0o1770);
-    assert_eq!(std::fs::metadata(fresh.join("job.json")).unwrap().permissions().mode() & 0o777, 0o640);
+    make_job_dir(&fresh, &job).unwrap();
+    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::metadata(fresh.join("job.json")).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 #[test]
@@ -828,8 +1235,9 @@ fn eight_steps_on_one_tag_each_take_their_own_verdict() {
     }
     let lines: Vec<String> = std::fs::read_to_string(d.results.join("3-abc")).unwrap().lines().map(str::to_string).collect();
     assert_eq!(lines, ["0 success", "1 exit-code", "2 exit-code", "0 success", "1 exit-code", "2 exit-code", "0 success", "1 exit-code"]);
-    // Every step's TMPDIR is its user's own, in the tag's work/.
-    assert!(d.work("3-abc").join("tmp-fetch").is_dir() && d.work("3-abc").join("tmp-build").is_dir());
+    // Every step's TMPDIR is its user's own, in the tag's work/; root's seal removes an empty one
+    // at each step's end, so a finished operation leaves work/ empty.
+    assert!(!d.work("3-abc").join("tmp-fetch").exists() && !d.work("3-abc").join("tmp-build").exists());
     clean_tag(&Direct, &d, "3-abc");
     assert!(!d.builds.join("3-abc").exists(), "the tag's build folder is gone");
     assert_eq!(std::fs::read_dir(d.steps.join("3-abc")).unwrap().count(), 8, "its steps are kept");
@@ -868,6 +1276,9 @@ enum FakeHeavy {
     RefuseNoLine(i32),
     /// Activating until stopped.
     Hang,
+    /// Root's seal refuses the start (its ExecStartPre, before the lease's): the lease program
+    /// never runs, so the last ExecStartPre has no end, and root's stop writes "seal failed".
+    SealRefused,
 }
 impl FakeCtl {
     fn new(results: PathBuf, verdicts: &[&'static str], delay: Duration) -> Self {
@@ -977,6 +1388,12 @@ impl Ctl for std::sync::Arc<FakeCtl> {
             }
             FakeHeavy::RefuseNoLine(code) => c.set(&unit, "failed", Some(ExecEnd::Exited(code))),
             FakeHeavy::Hang => {}
+            FakeHeavy::SealRefused => {
+                std::thread::sleep(Duration::from_millis(20));
+                c.set(&unit, "failed", None);
+                c.append_line(&unit, "seal failed");
+                c.unload(&unit);
+            }
         });
         Ok(())
     }
@@ -991,10 +1408,6 @@ impl Ctl for std::sync::Arc<FakeCtl> {
             return s.active.clone();
         }
         self.states.lock().unwrap().get(unit).cloned().unwrap_or_else(|| "inactive".into())
-    }
-    fn gid(&self, _group: &str) -> Option<u32> {
-        // SAFETY: getgid has no preconditions.
-        Some(unsafe { libc::getgid() })
     }
     fn unit_status(&self, unit: &str) -> UnitStatus {
         let known = self.status.lock().unwrap().get(unit).cloned();
@@ -1266,6 +1679,7 @@ fn only_a_releases_build_and_test_steps_are_heavy() {
     let spy = Spy(Default::default());
     let mut lines = vec![];
     release_build(&spy, &d, 7, "hello", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |l| lines.push(l.to_string())).unwrap();
+    // The default steps (cargo build, nextest) are both covered by these two: nothing more is built.
     assert_eq!(*spy.0.lock().unwrap(), ["Build build", "Build test"]);
     assert_eq!(lines.iter().filter(|l| *l == WAITING_FOR_MEMORY).count(), 2, "in the build's log: {lines:?}");
 }
@@ -1301,6 +1715,19 @@ fn a_test_step_without_a_lease_is_no_lease_not_failed_tests() {
         let staged: Vec<_> = std::fs::read_dir(&d.artifacts).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".stage")).collect();
         assert!(staged.is_empty(), "the stage file is removed: {staged:?}");
     }
+}
+
+#[test]
+fn a_heavy_step_the_seal_refuses_is_a_failed_step_not_no_lease() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    std::fs::create_dir_all(&d.results).unwrap();
+    let ctl = std::sync::Arc::new(FakeCtl::new(d.results.clone(), &[], Duration::ZERO).heavy(&[FakeHeavy::SealRefused]));
+    let r = fake_systemd(&ctl).leasing(MemoryLease::Unit);
+    let (res, said) = heavy_step(&r, &d, "47-s", "build", quick(Who::Build, 5));
+    let got = res.unwrap_or_else(|e| panic!("taken for a refused lease: {e:#}"));
+    assert!(!got.ok && !got.timed_out, "{got:?}");
+    assert!(!said.iter().any(|l| l.starts_with("memory granted")), "{said:?}");
 }
 
 #[test]
@@ -1373,6 +1800,22 @@ fn a_sweep_leaves_a_tag_whose_unit_is_not_at_rest() {
     ctl.states.lock().unwrap().clear();
     sweep_builds(&fake_systemd(&ctl), &d, |_| true);
     assert!(!d.job("5-s").exists() && d.steps.join("5-s").is_dir(), "at rest: moved aside and cleaned");
+}
+
+#[test]
+fn a_sweep_skips_a_tag_whose_clean_was_already_tried() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    // An ended operation whose clean was tried and left something behind.
+    std::fs::create_dir_all(d.work("6-left")).unwrap();
+    std::fs::create_dir_all(d.step("6-left", "clean-build")).unwrap();
+    // An ended operation never cleaned (its host killed between steps): swept.
+    std::fs::create_dir_all(d.work("7-new")).unwrap();
+    let ctl = std::sync::Arc::new(FakeCtl::new(d.results.clone(), &[], Duration::ZERO));
+    sweep_builds(&fake_systemd(&ctl), &d, |_| true);
+    let calls = ctl.calls.lock().unwrap().join(" ");
+    assert!(!calls.contains("6-left"), "no job for a tag already tried: {calls}");
+    assert!(d.work("6-left").is_dir() && !d.work("7-new").exists(), "{calls}");
 }
 
 #[test]
@@ -1676,4 +2119,145 @@ fn the_download_client_has_its_tls_provider() {
         ureq::Agent::config_builder().max_redirects(0).proxy(None).timeout_global(Some(std::time::Duration::from_secs(5))).tls_config(super::tls_ring()).build().into();
     assert!(agent.get(&format!("https://localhost:{port}/")).call().is_err());
     t.join().unwrap();
+}
+
+#[test]
+fn jobs_are_capped_at_eight_and_the_compile_step_uses_the_cap() {
+    assert_eq!(TestSettings::new(None, Some(12), None).jobs, MAX_JOBS);
+    assert_eq!(TestSettings::new(None, Some(3), None).jobs, 3);
+    let t = tempfile::tempdir().unwrap();
+    let (repo, _) = repo(t.path());
+    // cargo hands a build script its job count as NUM_JOBS: both steps must see the cap.
+    std::fs::write(repo.join("build.rs"), "fn main() { assert_eq!(std::env::var(\"NUM_JOBS\").unwrap(), \"8\"); }\n").unwrap();
+    git_cmd(&repo, &["add", "build.rs"]);
+    let c = with_tests(&repo, "fn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_adds() {\n        assert_eq!(1 + 1, 2);\n    }\n}\n");
+    let d = dirs(t.path());
+    let mut lines = vec![];
+    release_build(&Direct, &d, 1, "hello", &repo.display().to_string(), &c, "v1", &TestSettings::new(None, Some(12), None), |l| lines.push(l.to_string()))
+        .unwrap_or_else(|e| panic!("{e:#}\n{lines:?}"));
+    assert!(lines.iter().any(|l| l.contains("test (gshank-build, no network): passed")), "{lines:?}");
+}
+
+/// A CSS and JS kit with no Cargo.toml: `include` and deploy/, and a `run` check.
+fn kit(root: &Path, toml: &str) -> (PathBuf, String) {
+    let r = root.join("kit");
+    std::fs::create_dir_all(r.join("css")).unwrap();
+    std::fs::create_dir_all(r.join("deploy")).unwrap();
+    std::fs::write(r.join("css/house.css"), "body { margin: 0 }\n").unwrap();
+    std::fs::write(r.join("deploy/health.sh"), "echo ok\n").unwrap();
+    std::fs::write(r.join("SUMS"), format!("{}  css/house.css\n", sha(b"body { margin: 0 }\n"))).unwrap();
+    std::fs::write(r.join("gshank.toml"), toml).unwrap();
+    git_cmd(&r, &["init", "-q", "-b", "main"]);
+    git_cmd(&r, &["add", "-A"]);
+    git_cmd(&r, &["commit", "-q", "-m", "kit"]);
+    let c = git_cmd(&r, &["rev-parse", "HEAD"]);
+    (r, c)
+}
+
+const KIT_TOML: &str = "[build]\nsteps = [{ run = \"sha256sum -c SUMS && echo checked $GSHANK_RELEASE && touch css/planted.css\" }]\n\n[release]\ninclude = [\"css\"]\n";
+
+// If this failed, a release with no Rust code (a CSS and JS kit) would stop at
+// `cargo vendor`, or a check could add a file to what ships.
+#[test]
+fn a_release_with_no_cargo_toml_ships_its_files_after_its_own_checks() {
+    let t = tempfile::tempdir().unwrap();
+    let (repo, c) = kit(t.path(), KIT_TOML);
+    let d = dirs(t.path());
+    let mut lines = vec![];
+    let b = release_build(&Direct, &d, 1, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |l| lines.push(l.to_string()))
+        .unwrap_or_else(|e| panic!("{e:#}\n{lines:?}"));
+    let all = lines.join("\n");
+    assert!(all.contains("no Cargo.toml: files only") && all.contains("check-0 (gshank-build, no network)") && all.contains("checks passed before packing"), "{all}");
+    assert!(!lines.iter().any(|l| ["vendor", "dependencies", "deny", "advisories", "build", "test", "toolchain"].iter().any(|s| l.starts_with(s))), "{all}");
+    let mut names: Vec<String> = files_of(&d, &b.artifact).into_iter().map(|(p, _)| p).filter(|p| p != crate::package::DECLARED).collect();
+    names.sort();
+    assert_eq!(names, ["css/house.css", "deploy/health.sh"], "the commit's files, not the check's");
+    assert!(b.glibc.is_none() && b.toolchain.is_empty());
+    // The same commit again: the same bytes.
+    let b2 = release_build(&Direct, &d, 2, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {}).unwrap();
+    assert_eq!(b.artifact, b2.artifact);
+}
+
+#[test]
+fn a_failing_check_or_binaries_without_cargo_refuse_the_kit() {
+    let t = tempfile::tempdir().unwrap();
+    let (repo, _) = kit(t.path(), KIT_TOML);
+    let d = dirs(t.path());
+    std::fs::write(repo.join("css/house.css"), "edited by hand\n").unwrap();
+    git_cmd(&repo, &["commit", "-qam", "hand edit"]);
+    let c = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let e = release_build(&Direct, &d, 1, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {}).err().unwrap();
+    assert!(format!("{e:#}").contains("check-0 failed"), "{e:#}");
+    std::fs::write(repo.join("gshank.toml"), "[release]\nbinaries = [\"x\"]\ninclude = [\"css\"]\n").unwrap();
+    git_cmd(&repo, &["commit", "-qam", "binaries"]);
+    let c = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let e = release_build(&Direct, &d, 2, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {}).err().unwrap();
+    assert!(format!("{e:#}").contains("no Cargo.toml to build them from"), "{e:#}");
+    assert_eq!(std::fs::read_dir(&d.artifacts).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tar.zst")).count(), 0);
+}
+
+// The export job's release.json is untrusted: the builder re-checks a kit's checks.
+#[test]
+fn a_kits_checks_are_rechecked_and_other_steps_are_named_as_skipped() {
+    let t = tempfile::tempdir().unwrap();
+    let toml = "[build]\nsteps = [{ run = \"true\", timeout = 1801 }]\n\n[release]\ninclude = [\"css\"]\n";
+    let (repo, c) = kit(t.path(), toml);
+    let d = dirs(t.path());
+    let e = release_build(&Direct, &d, 1, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |_| {}).err().unwrap();
+    assert!(format!("{e:#}").contains("timeout of 1 to 1800"), "{e:#}");
+    std::fs::write(repo.join("gshank.toml"), "[build]\nsteps = [{ cargo = \"build\" }, { run = \"true\" }]\n\n[release]\ninclude = [\"css\"]\n").unwrap();
+    git_cmd(&repo, &["commit", "-qam", "a cargo step"]);
+    let c = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let mut lines = vec![];
+    release_build(&Direct, &d, 2, "kit", &repo.display().to_string(), &c, "v1", &TestSettings::default(), |l| lines.push(l.to_string())).unwrap();
+    assert!(lines.iter().any(|l| l == "1 [build] step(s) skipped: only run steps run without a Cargo.toml"), "{lines:?}");
+}
+
+#[test]
+fn an_export_that_isnt_exactly_the_commit_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("r");
+    std::fs::create_dir_all(r.join("deploy")).unwrap();
+    std::fs::write(r.join("deploy/run.sh"), "echo $Format:%H$\n").unwrap();
+    std::fs::write(r.join("deploy/keep.txt"), "kept\n").unwrap();
+    std::fs::write(r.join("odd\nname"), "a newline in its name\n").unwrap();
+    std::os::unix::fs::symlink("deploy/keep.txt", r.join("link")).unwrap();
+    git_cmd(&r, &["init", "-q", "-b", "main"]);
+    git_cmd(&r, &["add", "-A"]);
+    git_cmd(&r, &["commit", "-q", "-m", "plain"]);
+    let plain = git_cmd(&r, &["rev-parse", "HEAD"]);
+    let env: BTreeMap<String, String> = [("PATH".to_string(), std::env::var("PATH").unwrap()), ("HOME".into(), t.path().display().to_string())].into();
+    let mirror = r.join(".git");
+    let out = |n: &str| t.path().join(n);
+    export(&mirror, &plain, &out("a"), &env).expect("the commit as it is");
+    assert_eq!(std::fs::read_to_string(out("a/src/deploy/run.sh")).unwrap(), "echo $Format:%H$\n");
+    // export-subst rewrites a file on the way out.
+    std::fs::write(r.join(".gitattributes"), "deploy/run.sh export-subst\n").unwrap();
+    git_cmd(&r, &["add", "-A"]);
+    git_cmd(&r, &["commit", "-q", "-m", "subst"]);
+    let subst = git_cmd(&r, &["rev-parse", "HEAD"]);
+    let e = export(&mirror, &subst, &out("b"), &env).expect_err("refused").to_string();
+    assert!(e.contains("deploy/run.sh differs from its blob") && e.contains("refused"), "{e}");
+    // export-ignore leaves one out.
+    std::fs::write(r.join(".gitattributes"), "deploy/keep.txt export-ignore\n").unwrap();
+    git_cmd(&r, &["commit", "-qam", "ignore"]);
+    let ignore = git_cmd(&r, &["rev-parse", "HEAD"]);
+    let e = export(&mirror, &ignore, &out("c"), &env).expect_err("refused").to_string();
+    assert!(e.contains("deploy/keep.txt is in its tree but not in the export") && e.contains("refused"), "{e}");
+    // A twin whose name ends in a carriage return, rewritten while its twin isn't: git reads
+    // paths a line at a time and drops that last \r, so it must be hashed by itself.
+    std::fs::write(r.join("deploy/run.sh"), "echo $Format:%s$\n").unwrap();
+    std::fs::write(r.join("deploy/run.sh\r"), "echo $Format:%s$\n").unwrap();
+    std::fs::write(r.join(".gitattributes"), "\"deploy/run.sh\\r\" export-subst\n").unwrap();
+    git_cmd(&r, &["add", "-A"]);
+    git_cmd(&r, &["commit", "-qm", "twin"]);
+    let twin = git_cmd(&r, &["rev-parse", "HEAD"]);
+    let e = export(&mirror, &twin, &out("e"), &env).expect_err("refused").to_string();
+    assert!(e.contains("differs from its blob") && e.contains("refused"), "{e}");
+    std::fs::remove_file(r.join("deploy/run.sh\r")).unwrap();
+    // Attributes that leave the bytes alone are no reason to refuse.
+    std::fs::write(r.join(".gitattributes"), "*.sh diff=bash\n").unwrap();
+    git_cmd(&r, &["commit", "-qam", "harmless"]);
+    let harmless = git_cmd(&r, &["rev-parse", "HEAD"]);
+    export(&mirror, &harmless, &out("d"), &env).expect("bytes as committed");
 }

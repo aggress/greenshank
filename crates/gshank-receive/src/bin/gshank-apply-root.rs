@@ -392,28 +392,114 @@ fn run_step(number: Option<u64>) -> Result<ExitCode, Refused> {
     if rootstep::waiting_statement(&waiting_dir).as_deref() == Some(p.statement.as_str()) {
         let _ = std::fs::remove_dir_all(waiting_dir.join(rootstep::WAITING_DIR));
     }
+    // How it ended, for the server: never stops the step.
+    let mut warned = false;
+    let mut ending = |outcome: &str, tty: &mut Tty| {
+        if let Err(e) = rootstep::note_ending(Path::new(rootstep::DONE_FILE), p.step.step, outcome, now())
+            && !std::mem::replace(&mut warned, true)
+        {
+            let _ = tty.say(&format!("(Greenshank won't see how this step ends by itself: {}. Close it on its page if it runs.)\n", e.0));
+        }
+    };
+    ending("shown", &mut tty);
     let typed_code = number.is_none();
     tty.say(&rootstep::screen(&p, &settings.host, !typed_code))?;
     // The facts again, where the question is, so the diff can't scroll them away.
     tty.say(&rootstep::summary(&p, &settings.host, !typed_code))?;
-    let yes = if typed_code {
-        let answer = tty.ask("\nRead the step above; if it is what you meant to approve, type the code from your phone (anything else: nothing runs): ")?;
-        rootstep::code_matches(&answer, &p.statement)
+    // Up to three answers: an Enter pressed before the paste doesn't end it. End of
+    // input ends it at once; the window is checked before each new try.
+    let fresh = || p.step.check_fresh(now()).map_err(|e| Refused(e.0));
+    // Any way out of the question but a yes ends the step declined, and says nothing ran: a
+    // window that closed between tries, or before the run, included.
+    const USED_UP: &str = "Nothing ran. This approval is used up: to run the step, approve it again on your phone.\n";
+    let asked = if typed_code {
+        rootstep::ask_tries(
+            &mut tty,
+            "\nRead the step above; if it is what you meant to approve, type the code from your phone (3 tries; then nothing runs): ",
+            "Type the code from your phone: ",
+            "the code",
+            fresh,
+            |a| rootstep::code_matches(a, &p.statement),
+        )
     } else {
-        let answer = tty.ask("\nCheck the short code against your phone. Type the step's number to run it as root (anything else: nothing runs): ")?;
-        answer == p.step.step.to_string()
+        let want = p.step.step.to_string();
+        rootstep::ask_tries(
+            &mut tty,
+            "\nCheck the short code against your phone. Type the step's number to run it as root (3 tries; then nothing runs): ",
+            "Type the step's number: ",
+            "the step's number",
+            fresh,
+            |a| a == want,
+        )
     };
-    if !yes {
-        tty.say("Nothing ran. This approval is used up: to run the step, approve it again on your phone.\n")?;
-        return Ok(ExitCode::FAILURE);
-    }
     // The question may have stayed open: the window again, by the clock now.
-    p.step.check_fresh(now()).map_err(|e| Refused(e.0))?;
+    match asked.and_then(|yes| if yes { p.step.check_fresh(now()).map(|_| true).map_err(|e| Refused(e.0)) } else { Ok(false) }) {
+        Ok(true) => {}
+        Ok(false) => {
+            ending("declined", &mut tty);
+            let _ = tty.say(USED_UP);
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(e) => {
+            ending("declined", &mut tty);
+            let _ = tty.say(&format!("{}\n{USED_UP}", e.0));
+            return Err(e);
+        }
+    }
+    // From here the terminal's Ctrl-C or hang-up ends the script in its own way, and this waits
+    // for it and records how it ended: before, they ended this too, leaving the step `shown`.
+    // Before the baseline moves, so that a Ctrl-C can't leave it moved and the step `shown`.
+    helper::outlive_signals();
     // The diff's baseline moves only now, for a step that runs.
     rootstep::confirm(&mut record, &p);
     record.save(&record_path)?;
-    tty.say(&format!("Running {} as root, from {}:\n\n", escape_line(p.step.script.as_bytes()), p.tree.display()))?;
-    let status = rootstep::execute(&p, &sudo_user)?;
+    // Its output is kept; a log that can't be opened is said and doesn't stop the step.
+    let root = settings.root.as_ref();
+    let group = match root.and_then(|r| r.log_group.as_deref()) {
+        Some(g) => match gshank_receive::privileged::Accounts::group_by_name(&gshank_receive::privileged::System, g) {
+            Ok(Some(gid)) => Some(gid),
+            _ => {
+                let _ = tty.say(&format!("(No group {g} here, so the output's copy is root's alone.)\n"));
+                None
+            }
+        },
+        None => None,
+    };
+    let log = match rootstep::open_log(root.and_then(|r| r.log_dir.as_deref()).unwrap_or(rootstep::LOG_DIR), p.step.step, group) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            let _ = tty.say(&format!("(Its output won't be kept: {}.)\n", e.0));
+            None
+        }
+    };
+    let kept = log.as_ref().map(|(_, path)| path.clone());
+    // Past confirm, a terminal that has gone stops nothing: the step runs and its ending is recorded.
+    let _ = tty.say(&format!("Running {} as root, from {}:\n\n", escape_line(p.step.script.as_bytes()), p.tree.display()));
+    // How it ended is recorded before anything more goes to a terminal that may be gone.
+    let (status, copied, summary) = match rootstep::execute(&p, &sudo_user, log.map(|(f, _)| f)) {
+        Ok(s) => s,
+        Err(e) => {
+            ending("failed", &mut tty);
+            return Err(e);
+        }
+    };
+    // With how the script ended and its last SUMMARY line, so its page shows the result.
+    let done = rootstep::Ending {
+        step: p.step.step,
+        outcome: if status.success() { "ran" } else { "failed" }.into(),
+        at: now(),
+        exit: Some(rootstep::exit_word(status)),
+        summary,
+        copied: Some(copied),
+    };
+    if let Err(e) = rootstep::note_ending_with(Path::new(rootstep::DONE_FILE), done)
+        && !warned
+    {
+        let _ = tty.say(&format!("(Greenshank won't see how this step ends by itself: {}. Close it on its page if it runs.)\n", e.0));
+    }
+    if let Some(path) = kept.as_ref().filter(|_| copied) {
+        tty.say(&format!("\nIts output is kept in {}.", path.display()))?;
+    }
     if status.success() {
         tty.say(&format!("\nRoot step {} finished.\n", p.step.step))?;
         Ok(ExitCode::SUCCESS)
@@ -481,7 +567,7 @@ fn run_lock(base: &Path) -> Result<std::fs::File, Refused> {
 /// Freeze, lock, quiet hours (with the time the deploy may take) and the approval's 24 h.
 fn recheck(e: &gshank_receive::settings::EnvSettings, env_name: &str, state: &Path, d: &gshank_statement::Deploy) -> Result<(), Refused> {
     if gshank_receive::checks::frozen(&Path::new(ROOT).join("freeze"), env_name) {
-        return Err(Refused(format!("{env_name} is frozen by hand; lift it with sudo rm {ROOT}/freeze/{env_name} first")));
+        return Err(Refused(format!("{env_name} is frozen by hand; lift it by removing {ROOT}/freeze/{env_name}, or {ROOT}/freeze/all, whichever is there (both, if both are)")));
     }
     if let Some(why) = applyroot::lock_refusal(state, env_name, now(), d.hotfix)? {
         return Err(Refused(why));
@@ -798,14 +884,30 @@ impl Tty {
         self.w.write_all(s.as_bytes()).and_then(|()| self.w.flush()).map_err(|e| Refused(format!("/dev/tty: {e}")))
     }
 
+    /// End of input reads as an empty answer.
     fn ask(&mut self, q: &str) -> Result<String, Refused> {
+        Ok(self.ask_or_end(q)?.unwrap_or_default())
+    }
+
+    /// `None` at end of input (Ctrl-D, a closed terminal), told apart from an empty line. A
+    /// closed terminal also fails to write, so callers ignore what saying the end returns.
+    fn ask_or_end(&mut self, q: &str) -> Result<Option<String>, Refused> {
         use std::os::fd::AsRawFd;
         self.say(q)?;
         // SAFETY: a valid fd; drops anything typed before the question.
         unsafe { libc::tcflush(self.r.get_ref().as_raw_fd(), libc::TCIFLUSH) };
         let mut line = String::new();
-        self.r.read_line(&mut line).map_err(|e| Refused(format!("/dev/tty: {e}")))?;
-        Ok(line.trim().to_string())
+        let n = self.r.read_line(&mut line).map_err(|e| Refused(format!("/dev/tty: {e}")))?;
+        Ok((n > 0).then(|| line.trim().to_string()))
+    }
+}
+
+impl gshank_receive::rootstep::Asker for Tty {
+    fn ask(&mut self, q: &str) -> Result<Option<String>, Refused> {
+        self.ask_or_end(q)
+    }
+    fn say(&mut self, s: &str) -> Result<(), Refused> {
+        Tty::say(self, s)
     }
 }
 

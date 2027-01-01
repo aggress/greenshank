@@ -39,37 +39,35 @@ You need:
 
 - Linux (tested on Ubuntu 26.04, x86_64);
 - the Rust toolchain in `rust-toolchain.toml` (rustup installs it on first use);
-- `cargo-nextest`, `cargo-deny` and `cargo-audit`:
-  `cargo install --locked cargo-nextest cargo-deny cargo-audit`;
+- `cargo-nextest` and `cargo-deny`: `cargo install --locked cargo-nextest cargo-deny`;
 - for the browser tests only: Node.js (a current LTS), `openssl`, and Playwright's browsers.
 
 Then run the same checks CI runs:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo nextest run --workspace --locked
 cargo deny check
-cargo audit
 ```
 
 **Skipped tests.** About 20 tests are marked ignored and show as skipped. Most need the
 host to provide what `gshank check` provides: bubblewrap (`bwrap`) and cargo-nextest for the
 sandbox escape tests, or a systemd user manager (`systemd-run --user`) for the lease and
 unit tests. Turn them on with `--features gshank/host-tests` on a host that has those. One
-needs a no-network sandbox, one runs only as root in a throwaway VM, and one writes mock
-pages for review (`GSHANK_MESH_MOCK_DIR=<dir>`). `cargo nextest list --run-ignored only`
+needs a no-network sandbox and one runs only as root in a throwaway VM. `cargo nextest list --run-ignored only`
 lists them; each one's `#[ignore = "…"]` says what it needs.
 
 **Browser tests** (the approval page in Chromium, Firefox and WebKit):
 
 ```sh
-cd tests/ui && npm ci && npx playwright install --with-deps && cd ../..
+cd tests/ui && npm ci && npx playwright install && cd ../..
 tests/ui/browsers.sh                 # all three engines
 BROWSER=firefox tests/ui/run.sh      # one engine
 ```
 
-They build a test server, put it behind a local TLS front end for `greenshank.example.com`,
+`npx playwright install --with-deps` also installs the browsers' system packages with sudo:
+run that only with the host owner's go-ahead. They build a test server, put it behind a local TLS front end for `greenshank.example.com`,
 and clean up after themselves.
 
 ## Code style
@@ -80,6 +78,8 @@ and clean up after themselves.
   why it holds.
 - Errors say what went wrong and what to do, in plain words.
 - One fix, one regression test.
+- New test data uses example names: RFC 5737 and RFC 3849 addresses, `example.com`, users
+  such as `alice`. Older tests also use private ranges such as `10.0.0.x` and made-up paths.
 
 ## Design notes the comments cite
 

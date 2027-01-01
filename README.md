@@ -97,7 +97,7 @@ More in [ARCHITECTURE.md](ARCHITECTURE.md) and on the [docs site](https://aggres
 |---|---|
 | Checks | `gshank check --wait`: a sandboxed build and test of the working copy, with a pre-push hook |
 | Releases | `gshank release <project> --commit <sha> --release vX`: one hashed `.tar.zst` from a fresh clone, with every file's SHA-256 |
-| Deploys | `gshank deploy <env> --build <n>`: an atomic switch of a `current` link, units restarted in order, a health check, and automatic rollback |
+| Deploys | `gshank deploy <env> --build <n> --why <one sentence>`: an atomic switch of a `current` link, units restarted in order, a health check, and automatic rollback |
 | Approval | A web page for phone and desktop: what will change, red flags first, one passkey touch |
 | Root changes | `gshank-apply-root`: an exact list of root file kinds, shown and confirmed on the target |
 | Identity | Callers are known by their Unix user on a local socket: no tokens to leak |

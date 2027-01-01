@@ -42,6 +42,7 @@ fn start(me_as: &str) -> Server {
     roles.insert("agent".to_string(), Role::Agent.into());
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: db.clone(),

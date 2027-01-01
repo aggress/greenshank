@@ -11,7 +11,9 @@
 //! note. `key` registers a placeholder passkey, so the page shows Approve (it can sign
 //! nothing); without it the one-time code registers the first passkey. `rootstep` adds a
 //! root step waiting for approval with long real names, for a look; `rootflow` one
-//! in the world's own repo, so approving it makes a real bundle (recorded, not run).
+//! in the world's own repo, so approving it makes a real bundle (recorded, not run). `rootwait`
+//! ties the `rootstep` one to the waiting deployment, so its page waits for it; `rootdone`
+//! has it sent, run and closed with a note; `rootonhost` has it approved and waiting on its host.
 
 #[path = "../tests/common/ui_world.rs"]
 mod ui_world;
@@ -24,7 +26,7 @@ use ui_world::{Cfg, RootStepCfg, world};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: ui_world routine|root [key] [rootstep|rootflow]");
+        eprintln!("usage: ui_world routine|root [key] [rootstep|rootflow] [rootwait|rootdone|rootonhost]");
         std::process::exit(64);
     };
     let root = match args.first().map(String::as_str) {
@@ -32,12 +34,15 @@ fn main() {
         Some("root") => true,
         _ => usage(),
     };
-    let (mut key, mut root_step) = (false, None);
+    let (mut key, mut root_step, mut root_wait, mut root_done, mut root_on_host) = (false, None, false, false, false);
     for a in &args[1..] {
         match a.as_str() {
             "key" => key = true,
             "rootstep" => root_step = Some(RootStepCfg::Look),
             "rootflow" => root_step = Some(RootStepCfg::Flow),
+            "rootwait" => root_wait = true,
+            "rootdone" => root_done = true,
+            "rootonhost" => root_on_host = true,
             _ => usage(),
         }
     }
@@ -58,6 +63,28 @@ fn main() {
         db::finish_build(&c, b, true, Some(&format!("blake3:{}", "cd".repeat(32))), None, "ok", now).unwrap();
         let build = db::builds(&c, Some(b), 1).unwrap().remove(0);
         db::new_deployment(&c, "notes-archive-prod", &build, false, "finished", "alice", now).unwrap();
+    }
+
+    if let (true, Some(id)) = (root_wait, w.root) {
+        let c = rusqlite::Connection::open(w._d.path().join("g.db")).expect("the world's db");
+        c.execute("UPDATE root_steps SET after_deployment = ?2 WHERE id = ?1", [id, w.wait]).unwrap();
+    }
+
+    if let (true, Some(id)) = (root_on_host, w.root) {
+        use gshank_server::db;
+        let c = db::open(&w._d.path().join("g.db")).expect("the world's db");
+        let now = ui_world::now_ms();
+        db::approve_root_step(&c, id, "{}", "web:alice", now - 120_000).unwrap();
+        db::finish_root_step(&c, id, "root_step_waiting", "root step is waiting for you on build1: run sudo gshank-apply-root run and type the short code", now - 110_000).unwrap();
+    }
+
+    if let (true, Some(id)) = (root_done, w.root) {
+        use gshank_server::db;
+        let c = db::open(&w._d.path().join("g.db")).expect("the world's db");
+        let now = ui_world::now_ms();
+        db::approve_root_step(&c, id, "{}", "web:alice", now - 600_000).unwrap();
+        db::finish_root_step(&c, id, "root_step_waiting", "root step is waiting for you on build1: run sudo gshank-apply-root run and type the short code", now - 590_000).unwrap();
+        db::close_root_step(&c, id, "alice", "SUMMARY: OK onboard-notes-hub1: authelia-look-very-long-value checked, 3 files in place", now - 60_000).unwrap();
     }
 
     // The one-time passkey code, as `gshank passkey-code` asks for it (the owner, over the

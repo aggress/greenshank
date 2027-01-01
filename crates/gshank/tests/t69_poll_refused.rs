@@ -62,11 +62,29 @@ fn a_refused_poll_names_the_command_to_come_back_to() {
     assert!(refused[0].contains("build 7: see gshank build 7"), "{}", refused[0]);
     assert!(!err.contains("gshank deployment"), "{err}");
 
-    let (code, out, err) = run(&["deploy", "staging", "--build", "7"], &sock);
+    let (code, out, err) = run(&["deploy", "staging", "--build", "7", "--why", "Fixes the login page"], &sock);
     assert_eq!(code, 2, "stdout: {out} stderr: {err}");
     let refused: Vec<_> = err.lines().filter(|l| l.contains("refused")).collect();
     assert_eq!(refused.len(), 1, "expected exactly one refused line, got: {err}");
     assert!(refused[0].contains(REASON), "{}", refused[0]);
     assert!(refused[0].contains("deployment 9: see gshank deployment 9"), "{}", refused[0]);
     assert!(!err.contains("gshank build"), "{err}");
+}
+
+// The sentence is required, and a blank one is refused before anything is asked.
+#[test]
+fn deploy_and_a_root_step_ask_need_a_sentence() {
+    let t = tempfile::tempdir().unwrap();
+    let sock = t.path().join("none.sock");
+    let c = "0123456789abcdef0123456789abcdef01234567";
+    for args in [
+        vec!["deploy", "staging", "--build", "7"],
+        vec!["deploy", "staging", "--build", "7", "--why", "  "],
+        vec!["root-step", "--project", "p", "--host", "h", "--commit", c, "--script", "s.sh"],
+        vec!["root-step", "--project", "p", "--host", "h", "--commit", c, "--script", "s.sh", "--why", ""],
+    ] {
+        let (code, out, err) = run(&args, &sock);
+        assert_eq!(code, 64, "{args:?}: stdout {out} stderr {err}");
+        assert!(err.contains("--why"), "{args:?}: {err}");
+    }
 }

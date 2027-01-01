@@ -91,6 +91,7 @@ fn world() -> World {
     let sock = d.path().join("cli.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: sock.clone(),
         db: d.path().join("g.db"),

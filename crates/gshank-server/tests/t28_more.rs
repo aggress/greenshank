@@ -232,6 +232,7 @@ fn dirs(root: &Path, key: Option<&Path>) -> Dirs {
         toolchain: { PathBuf::from(env!("CARGO")).parent().unwrap().to_path_buf() },
         artifacts: root.join("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec!["files.example".into()],
         fetch_max_mb: 200,
         fetch_keys: keys,

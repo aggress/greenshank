@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{AppState, FIRST_KEY_CODE_TTL};
 use crate::build::Changes;
-use crate::config::WebConfig;
+use crate::config::{ThemeNames, WebConfig};
 use crate::db;
 use crate::deploy;
 use crate::webauthn_reg;
@@ -116,16 +116,167 @@ impl Kit {
         let (css, theme_js, js) = (text("kit.css")?, text("kit-theme.js")?, text("kit.js")?);
         let (fonts, birds) = (folder("fonts", ".woff2")?, folder("birds", ".svg")?);
         ensure!(birds.iter().any(|(n, _)| n == "greenshank.svg"), "[web] theme_dir: {} is missing", dir.join("birds/greenshank.svg").display());
+        Ok(Kit::assemble(css, theme_js, js, fonts, birds))
+    }
+
+    /// A shared kit's `kit/` folder: every file its `SHA256SUMS` lists is read and checked,
+    /// within its limits, and the whole set is used or none of it. Its stylesheet and two
+    /// scripts are found under the names `[web] theme_names` gives, then `fonts/*.woff2` and
+    /// `birds/*.svg` (with `greenshank.svg`); other files it lists, such as licence texts, are
+    /// checked and not served.
+    pub fn load_house(kit: &Path, names: &ThemeNames) -> anyhow::Result<Kit> {
+        let m = std::fs::symlink_metadata(kit).with_context(|| format!("{} is missing", kit.display()))?;
+        ensure!(m.is_dir(), "{} is not a folder", kit.display());
+        let read = |rel: &str| -> anyhow::Result<Vec<u8>> {
+            let p = kit.join(rel);
+            let m = std::fs::symlink_metadata(&p).with_context(|| format!("{} is missing", p.display()))?;
+            ensure!(m.is_file(), "{} is not a plain file", p.display());
+            ensure!(m.len() <= KIT_FILE_MAX, "{} is over {KIT_FILE_MAX} bytes", p.display());
+            let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+            ensure!(b.len() as u64 <= KIT_FILE_MAX, "{} is over {KIT_FILE_MAX} bytes", p.display());
+            Ok(b)
+        };
+        let sums = String::from_utf8(read("SHA256SUMS")?).context("SHA256SUMS is not UTF-8")?;
+        let (mut files, mut total) = (BTreeMap::<String, Vec<u8>>::new(), 0u64);
+        for (i, line) in sums.lines().enumerate() {
+            let (sum, path) = line.split_once("  ").with_context(|| format!("SHA256SUMS line {} is not `<sum>  <path>`", i + 1))?;
+            ensure!(sum.len() == 64 && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "SHA256SUMS line {}: not a lowercase sha256", i + 1);
+            ensure!(house_path_ok(path), "SHA256SUMS line {}: the path {path:?} is not allowed", i + 1);
+            ensure!(files.len() < HOUSE_KIT_FILES, "SHA256SUMS lists more than {HOUSE_KIT_FILES} files");
+            let b = read(path)?;
+            total += b.len() as u64;
+            ensure!(total <= HOUSE_KIT_TOTAL, "the kit is over {HOUSE_KIT_TOTAL} bytes");
+            ensure!(hex(&Sha256::digest(&b)) == sum, "{path} doesn't match its sum in SHA256SUMS");
+            ensure!(files.insert(path.to_string(), b).is_none(), "SHA256SUMS lists {path} twice");
+        }
+        let mut take = |name: &str| -> anyhow::Result<String> {
+            let b = files.remove(name).with_context(|| format!("SHA256SUMS doesn't list {name} (named by [web] theme_names)"))?;
+            String::from_utf8(b).with_context(|| format!("{name} is not UTF-8"))
+        };
+        let (css, theme_js, js) = (take(&names.css)?, take(&names.before_paint)?, take(&names.js)?);
+        let pick = |sub: &str, ext: &str| -> Vec<(String, Vec<u8>)> {
+            files.iter().filter_map(|(p, b)| p.strip_prefix(sub).filter(|n| kit_name_ok(n, ext)).map(|n| (n.to_string(), b.clone()))).collect()
+        };
+        let (fonts, birds) = (pick("fonts/", ".woff2"), pick("birds/", ".svg"));
+        ensure!(birds.iter().any(|(n, _)| n == "greenshank.svg"), "SHA256SUMS doesn't list birds/greenshank.svg");
+        Ok(Kit::assemble(css, theme_js, js, fonts, birds))
+    }
+
+    fn assemble(css: String, theme_js: String, js: String, fonts: Vec<(String, Vec<u8>)>, birds: Vec<(String, Vec<u8>)>) -> Kit {
         let v = fingerprint([css.as_bytes(), theme_js.as_bytes(), js.as_bytes()].into_iter().chain(fonts.iter().chain(&birds).flat_map(|(n, b)| [n.as_bytes(), b.as_slice()])));
         // Its font and bird links carry the fingerprint too, so a new kit is fetched although
         // the old one is kept for a year.
         let css = css.replace(".woff2\")", &format!(".woff2?v={v}\")")).replace(".svg)", &format!(".svg?v={v})"));
-        Ok(Kit { css, theme_js, js, fonts, birds, v })
+        Kit { css, theme_js, js, fonts, birds, v }
     }
 
     fn bird(&self) -> &[u8] {
         self.birds.iter().find(|(n, _)| n == "greenshank.svg").map_or(&[][..], |(_, b)| b)
     }
+}
+
+/// A shared kit's limits: files listed, and bytes in all.
+const HOUSE_KIT_FILES: usize = 200;
+const HOUSE_KIT_TOTAL: u64 = 8 << 20;
+
+/// A path a shared kit's `SHA256SUMS` may list: `A-Z a-z 0-9 . _ - /`, relative, and no part
+/// empty, `..`, or starting with `.` or `-`. `[web] theme_names` are held to it too.
+pub(crate) fn house_path_ok(p: &str) -> bool {
+    p.len() <= 200
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && p.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-'))
+}
+
+/// A shared kit followed on each request (`[web] house_kit`): `current` is read with readlink
+/// and, when its text changes, the release it names is loaded through the resolved path, so
+/// one load never mixes two releases. Each release is loaded once and kept for the server's
+/// life (a few hundred KiB each; a deploy is days apart), so going back to one costs nothing.
+#[derive(Debug)]
+struct HouseKit {
+    dir: std::path::PathBuf,
+    names: ThemeNames,
+    seen: Mutex<HouseSeen>,
+}
+
+#[derive(Debug, Default)]
+struct HouseSeen {
+    /// The link text last acted on (or the error reading it), so each change is loaded, and
+    /// each failure logged, once.
+    link: Option<String>,
+    /// The set in use: the last one that passed. None until one has, then `theme_dir`'s is used.
+    kit: Option<&'static Kit>,
+    loaded: HashMap<String, &'static Kit>,
+    /// When the link's set last failed, and why: it is tried again after `HOUSE_KIT_RETRY`.
+    failed: Option<(Instant, String)>,
+}
+
+/// How long a set that failed is left before it is read again.
+const HOUSE_KIT_RETRY: Duration = Duration::from_secs(60);
+
+impl HouseKit {
+    fn now(&self) -> Option<&'static Kit> {
+        // Held across the read, so a request that read an older link can't switch back after one
+        // that read the newer.
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let link = std::fs::read_link(self.dir.join("current")).map_err(|e| e.to_string()).and_then(|t| {
+            let t = t.to_str().map(str::to_string).ok_or("its link is not UTF-8")?;
+            match t.strip_prefix("releases/") {
+                // The receiver's own rule for a release folder's name.
+                Some(n) if gshank_receive::helper::plain_folder(n) => Ok(t),
+                _ => Err(format!("its link {t:?} isn't releases/<name>")),
+            }
+        });
+        let key = match &link {
+            Ok(t) => t.clone(),
+            Err(e) => format!("error: {e}"),
+        };
+        // A link already acted on: its set, or after a failure the kit before it, until a minute
+        // has passed; then a failed load is tried again (a passing read error), logged only if
+        // its reason changed.
+        let again = seen.link.as_deref() == Some(key.as_str());
+        if again && seen.failed.as_ref().is_none_or(|(at, _)| at.elapsed() < HOUSE_KIT_RETRY) {
+            return seen.kit;
+        }
+        let said = if again { seen.failed.take().map(|(_, e)| e) } else { None };
+        seen.link = Some(key);
+        seen.failed = None;
+        let what = format!("[web] house_kit {}", self.dir.join("current").display());
+        let err = match link {
+            Err(e) => Some(e),
+            Ok(t) => match seen.loaded.get(&t).copied() {
+                Some(k) => {
+                    seen.kit = Some(k);
+                    None
+                }
+                None => match Kit::load_house(&self.dir.join(&t).join("kit"), &self.names) {
+                    Ok(k) => {
+                        let k: &'static Kit = Box::leak(Box::new(k));
+                        seen.loaded.insert(t.clone(), k);
+                        seen.kit = Some(k);
+                        eprintln!("gshank-server: {what} -> {t}: serving its kit");
+                        None
+                    }
+                    Err(e) => Some(format!("-> {t}: {e:#}")),
+                },
+            },
+        };
+        if let Some(e) = err {
+            if said.as_deref() != Some(e.as_str()) {
+                eprintln!("gshank-server: {what} {e}; {}", keeping(seen.kit));
+            }
+            seen.failed = Some((Instant::now(), e));
+        }
+        seen.kit
+    }
+}
+
+/// `[web] house_kit`, followed under `[web] theme_names`; None when unset.
+fn house_kit(cfg: &WebConfig) -> Option<Arc<HouseKit>> {
+    cfg.house_kit.clone().map(|dir| Arc::new(HouseKit { dir, names: cfg.theme_names.clone(), seen: Mutex::default() }))
+}
+
+fn keeping(k: Option<&Kit>) -> &'static str {
+    if k.is_some() { "the kit before it stays" } else { "theme_dir's kit stays (or the plain look)" }
 }
 
 /// A file name the kit may serve: letters, digits, `-`, `_` and `.`, not starting with a dot,
@@ -136,14 +287,14 @@ fn kit_name_ok(name: &str, ext: &str) -> bool {
 
 /// `/theme/fonts/{name}` and `/theme/birds/{name}`: one of the kit's, else not found.
 async fn kit_font(State(w): State<Web>, UrlPath(name): UrlPath<String>) -> Response {
-    match w.kit.as_ref().and_then(|k| k.fonts.iter().find(|(n, _)| *n == name)) {
+    match w.kit().and_then(|k| k.fonts.iter().find(|(n, _)| *n == name)) {
         Some((_, b)) => ([(header::CONTENT_TYPE, "font/woff2")], b.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
 async fn kit_bird(State(w): State<Web>, UrlPath(name): UrlPath<String>) -> Response {
-    match w.kit.as_ref().and_then(|k| k.birds.iter().find(|(n, _)| *n == name)) {
+    match w.kit().and_then(|k| k.birds.iter().find(|(n, _)| *n == name)) {
         Some((_, b)) => ([(header::CONTENT_TYPE, "image/svg+xml")], b.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -151,7 +302,7 @@ async fn kit_bird(State(w): State<Web>, UrlPath(name): UrlPath<String>) -> Respo
 
 /// `/theme/kit.css`, `/theme/kit-theme.js` and `/theme/kit.js`; not found with no kit.
 async fn kit_file(State(w): State<Web>, UrlPath(name): UrlPath<String>) -> Response {
-    let Some(k) = w.kit.as_ref() else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(k) = w.kit() else { return StatusCode::NOT_FOUND.into_response() };
     match name.as_str() {
         "kit.css" => ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], k.css.clone()).into_response(),
         "kit-theme.js" => ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], k.theme_js.clone()).into_response(),
@@ -163,7 +314,7 @@ async fn kit_file(State(w): State<Web>, UrlPath(name): UrlPath<String>) -> Respo
 
 /// The tab's and top bar's icon: the kit's bird, else the plain look's.
 async fn favicon(State(w): State<Web>) -> Response {
-    let body = w.kit.as_ref().map_or(ICON.as_bytes().to_vec(), |k| k.bird().to_vec());
+    let body = w.kit().map_or(ICON.as_bytes().to_vec(), |k| k.bird().to_vec());
     ([(header::CONTENT_TYPE, "image/svg+xml")], body).into_response()
 }
 
@@ -188,12 +339,21 @@ type ChangesCache = Arc<Mutex<HashMap<(i64, Option<String>), Changes>>>;
 /// gave and when it was received, if any).
 type StatusCache = Arc<Mutex<HashMap<String, (Instant, Option<(Value, i64)>)>>>;
 
+impl Web {
+    /// The kit to serve now: the shared kit's last good set, else `theme_dir`'s, else none.
+    fn kit(&self) -> Option<&'static Kit> {
+        self.house.as_ref().and_then(|h| h.now()).or(self.theme)
+    }
+}
+
 #[derive(Clone)]
 struct Web {
     app: AppState,
     cfg: WebConfig,
-    /// The theme kit, read once at start; None for the plain look.
-    kit: Option<&'static Kit>,
+    /// `theme_dir`'s kit, read once at start; None for the plain look.
+    theme: Option<&'static Kit>,
+    /// `house_kit`'s, followed on each request; it wins once a set of it has passed.
+    house: Option<Arc<HouseKit>>,
     rp_id: String,
     /// Registration challenge (base64url) → (text it is the hash of, when made).
     registrations: Arc<Mutex<HashMap<String, (String, Instant)>>>,
@@ -297,14 +457,19 @@ pub fn demo_router(app: AppState, cfg: WebConfig) -> anyhow::Result<Router> {
 fn build_router(app: AppState, cfg: WebConfig, demo: bool) -> anyhow::Result<Router> {
     let rp_id = passkey::rp_id(&cfg.origin).map(str::to_string).unwrap_or_default();
     // Read once for the server's life, so it is kept for good.
-    let kit = match &cfg.theme_dir {
+    let theme = match &cfg.theme_dir {
         Some(d) => Some(&*Box::leak(Box::new(Kit::load(d)?))),
         None => None,
     };
+    let house = house_kit(&cfg);
+    if let Some(h) = &house {
+        h.now(); // read it at start, so its first log line comes then and not on a page
+    }
     let w = Web {
         app,
         cfg,
-        kit,
+        theme,
+        house,
         rp_id,
         registrations: Arc::new(Mutex::new(HashMap::new())),
         checked: Arc::new(Mutex::new(HashMap::new())),
@@ -535,6 +700,22 @@ fn number_word(n: usize) -> String {
     ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"].get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string())
 }
 
+/// The project an approval is for, first and large on its page.
+fn ap_for(project: &str) -> String {
+    format!("<p class=\"ap-for\">{}</p>", esc(&capital(project)))
+}
+
+/// What the release or script does, in the asking project's own sentence: "Web says: …".
+/// Greenshank doesn't check it, so it is labelled as the project's words. An older CLI gives
+/// none: then that is said, in amber.
+fn says(project: &str, why: Option<&str>) -> String {
+    let p = esc(&capital(project));
+    match why.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => format!("<p class=\"says\"><span class=\"says-who\">{p} says:</span> <bdi>{}</bdi></p>", esc(w)),
+        None => format!("<p class=\"says says-none\">{p} gave no summary of what this does.</p>"),
+    }
+}
+
 fn capital(host: &str) -> String {
     let mut c = host.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -600,6 +781,7 @@ fn outcome_words(o: &str) -> &'static str {
         "rejected" => "rejected by you",
         "superseded" => "replaced by a newer request you approved",
         "withdrawn" => "withdrawn by whoever asked for it",
+        "closed" => "closed: what it needed never deployed",
         "unknown" => "outcome unknown",
         "expired" => "expired before it was approved",
         _ => "finished",
@@ -630,7 +812,7 @@ const ICONS: &str = r##"<svg class="abs" width="0" height="0" aria-hidden="true"
 </svg>"##;
 
 /// The house's light/dark switch: the bare half-circle icon (the kit's theme-toggle.svg);
-/// house-shell.js wires it and keeps its label right.
+/// the kit's shell script wires it and keeps its label right.
 const THEME: &str = "<button type=\"button\" class=\"house-theme-btn\" data-house-theme-toggle aria-label=\"Switch to dark theme\"><svg viewBox=\"0 0 20 20\" width=\"20\" height=\"20\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7.25\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 2.75a7.25 7.25 0 0 0 0 14.5z\" fill=\"currentColor\"/></svg></button>";
 
 fn icon(name: &str) -> String {
@@ -756,7 +938,7 @@ struct Nav {
 }
 
 async fn mesh_nav(w: &Web) -> Nav {
-    let (apps, kit, demo) = (w.cfg.house_apps.is_some(), w.kit, w.demo);
+    let (apps, kit, demo) = (w.cfg.house_apps.is_some(), w.kit(), w.demo);
     if w.app.mesh.is_none() {
         return Nav { mesh: None, apps, kit, demo };
     }
@@ -815,6 +997,20 @@ struct Snapshot {
     builds: Vec<db::Build>,
     /// Root steps, newest first.
     roots: Vec<db::RootStep>,
+    /// Each step waiting for approval that can't be approved yet, and why.
+    gates: std::collections::BTreeMap<i64, db::AfterDeployment>,
+}
+
+/// The deployment gate of each root step still waiting for approval, where it isn't ready.
+fn gates_of(c: &rusqlite::Connection, roots: &[db::RootStep]) -> anyhow::Result<std::collections::BTreeMap<i64, db::AfterDeployment>> {
+    let mut out = std::collections::BTreeMap::new();
+    for r in roots.iter().filter(|r| r.state == "waiting_approval") {
+        let g = db::root_step_gate(c, r)?;
+        if g != db::AfterDeployment::Ready {
+            out.insert(r.id, g);
+        }
+    }
+    Ok(out)
 }
 
 async fn snapshot(w: &Web, limit: u32) -> anyhow::Result<Snapshot> {
@@ -842,12 +1038,15 @@ async fn snapshot_of(w: &Web, limit: u32, project: Option<String>) -> anyhow::Re
                 envs.push(EnvView { env, live, last });
             }
             let Some(p) = project else {
-                return Ok(Snapshot { envs, deployments: db::deployments(c, None, limit)?, builds: db::builds(c, None, limit)?, roots: db::root_steps(c, None, limit)? });
+                let roots = db::root_steps(c, None, limit)?;
+                let gates = gates_of(c, &roots)?;
+                return Ok(Snapshot { envs, deployments: db::deployments(c, None, limit)?, builds: db::builds(c, None, limit)?, roots, gates });
             };
             let one = std::collections::BTreeSet::from([p.clone()]);
             let mut roots = db::root_steps(c, None, limit)?;
             roots.retain(|r| r.project == p);
-            Ok(Snapshot { envs, deployments: db::deployments_of(c, Some(&one), limit)?, builds: db::builds_of(c, Some(&one), limit)?, roots })
+            let gates = gates_of(c, &roots)?;
+            Ok(Snapshot { envs, deployments: db::deployments_of(c, Some(&one), limit)?, builds: db::builds_of(c, Some(&one), limit)?, roots, gates })
         })
         .await
 }
@@ -1231,7 +1430,17 @@ async fn overview(State(w): State<Web>, h: HeaderMap) -> Response {
         item(
             &format!("Root step #{} · {}", r.id, esc(&r.project)),
             &format!("Run {} as root → {host}", mono(&r.script)),
-            &format!("{} asked at {}. It runs as root only once you type its code on {host}.", esc(&asker(&r.requested_by, &w.cfg.approver)), time(r.created_ms)),
+            &format!(
+                "{} asked at {}.{}{} It runs as root only once you type its code on {host}.",
+                esc(&asker(&r.requested_by, &w.cfg.approver)),
+                time(r.created_ms),
+                r.why.as_deref().map(|w| format!(" Why: <bdi>{}</bdi>.", esc(w.trim_end_matches('.')))).unwrap_or_default(),
+                match s.gates.get(&r.id) {
+                    Some(db::AfterDeployment::Waiting(n, _)) => format!(" It waits for deployment {n} to deploy on {host}; approve it once that one has."),
+                    Some(db::AfterDeployment::Ended(n, _)) => format!(" Deployment {n}, which it needed, didn't deploy, so it can only be rejected."),
+                    _ => String::new(),
+                }
+            ),
             "",
             &format!("/r/{}", r.id),
             &format!("Review root step {}", r.id),
@@ -1243,8 +1452,17 @@ async fn overview(State(w): State<Web>, h: HeaderMap) -> Response {
         item(
             &format!("Root step #{} · {}", r.id, esc(&r.project)),
             &format!("Run {} on {host}", mono(&r.script)),
-            &format!("You approved it. Nothing runs until you run this on {host} itself and type the code from its page; it holds it until {until}."),
-            run_line(),
+            &format!("You approved it. Nothing runs until you run this on {host} itself and type the short code below there; it holds it until {until}."),
+            // The code beside the line, inside this step's own card with its host named, so a step
+            // waiting on another host can't lend its code (one click and a scroll less).
+            // The same as the step's page shows, to the same signed-in approver, no-store; it goes
+            // with the card once the step has run, been superseded or its window has closed.
+            &format!(
+                "{}<p class=\"m-8-0-0\" id=\"sc-{id}-l\">Short code for step #{id} on {host}:</p><code class=\"run-line short-code\" id=\"sc-{id}\" data-label=\"sc-{id}-l\">{}</code>",
+                run_line(),
+                esc(&gshank_receive::rootstep::short_code(&r.statement)),
+                id = r.id
+            ),
             &format!("/r/{}", r.id),
             &format!("Open root step {}", r.id),
         );
@@ -1361,7 +1579,7 @@ fn filter_form(action: &str, pick: Option<&str>, names: &[String]) -> String {
         let _ = write!(o, "<option value=\"{0}\"{1}>{0}</option>", esc(n), if pick == Some(n.as_str()) { " selected" } else { "" });
     }
     format!(
-        "<form class=\"gs-filter\" method=\"get\" action=\"{action}\"><label class=\"for\" for=\"project-filter\">Project</label><select id=\"project-filter\" name=\"project\">{o}</select><button class=\"house-btn\" type=\"submit\">Show</button></form>"
+        "<form class=\"gs-filter\" method=\"get\" action=\"{action}\"><label class=\"for\" for=\"project-filter\">Project</label><span class=\"house-drop\"><select id=\"project-filter\" class=\"house-select\" name=\"project\">{o}</select></span><button class=\"house-btn\" type=\"submit\">Show</button></form>"
     )
 }
 
@@ -1447,7 +1665,11 @@ fn root_status(r: &db::RootStep) -> String {
     match (r.state.as_str(), r.outcome.as_deref()) {
         ("waiting_approval", _) => status("warn", "wait", "Waiting for you"),
         ("sending", _) => status("quiet", "wait", "Sending"),
-        (_, Some("root_step_waiting" | "unknown")) if r.done_ms.is_some() => status("good", "good", &format!("Run on {}", capital(&r.host))),
+        (_, Some("root_step_waiting" | "unknown")) if r.done_ms.is_some() => match r.host_ending.as_deref() {
+            Some("failed") => status("bad", "bad", &format!("Failed on {}", capital(&r.host))),
+            Some("declined") => status("quiet", "good", &format!("Declined on {}: nothing ran", capital(&r.host))),
+            _ => status("good", "good", &format!("Run on {}", capital(&r.host))),
+        },
         (_, Some("root_step_waiting" | "unknown")) if r.replaced_by.is_some() => {
             status("quiet", "good", &format!("No longer waiting on {}: step {} came after", capital(&r.host), r.replaced_by.unwrap_or_default()))
         }
@@ -1455,6 +1677,8 @@ fn root_status(r: &db::RootStep) -> String {
         (_, Some("root_step_waiting")) => status("quiet", "wait", &format!("Sent to {}; its window has closed", capital(&r.host))),
         (_, Some("rejected")) => status("quiet", "bad", "Rejected"),
         (_, Some("expired")) => status("quiet", "wait", "Expired"),
+        (_, Some("withdrawn")) => status("quiet", "bad", "Withdrawn by whoever asked for it"),
+        (_, Some("closed")) => status("quiet", "bad", "Closed: what it needed never deployed"),
         (_, Some("not_sent")) => status("quiet", "bad", "Not sent"),
         (_, Some("refused")) => status("bad", "bad", "Refused"),
         _ => status("warn", "wait", "Outcome unknown"),
@@ -1540,10 +1764,11 @@ async fn root_step_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath
             let Some(r) = db::root_steps(c, Some(id), 1)?.into_iter().next() else { return Ok(None) };
             let repo = db::project(c, &r.project)?.map(|p| p.repo).unwrap_or_default();
             let last = db::last_root_commit(c, &r.project, &r.host, &r.script, r.id)?;
-            Ok(Some((r, repo, last, db::passkeys(c)?, db::waiting_count(c)? as usize)))
+            let gate = db::root_step_gate(c, &r)?;
+            Ok(Some((r, repo, last, db::passkeys(c)?, db::waiting_count(c)? as usize, gate)))
         })
         .await;
-    let (r, repo, last, keys, wait_n) = match found {
+    let (r, repo, last, keys, wait_n, gate) = match found {
         Ok(Some(x)) => x,
         Ok(None) => return plain(StatusCode::NOT_FOUND, "No such root step."),
         Err(e) => return plain(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
@@ -1567,14 +1792,61 @@ async fn root_step_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath
     };
 
     if r.state != "waiting_approval" {
-        let _ =
-            write!(body, "<div class=\"ap-head\"><h1>Run {} as root on {}</h1>{}<p>{}</p>", mono(&script), esc(&host), root_status(&r), esc(r.message.as_deref().unwrap_or("")));
+        // A step that has run says so first, and when; the host's old "waiting for you" line would mislead.
+        let said = match r.done_ms {
+            // The host's own record of how it ended.
+            Some(_) if r.done_by.as_deref().is_some_and(|b| b.starts_with("host:")) => {
+                let what = match r.host_ending.as_deref() {
+                    Some("failed") => "<strong>It failed.</strong> It ran on {h} and exited with an error. Running it again needs a new approval.",
+                    Some("declined") => "<strong>Declined.</strong> It was shown on {h} and nothing ran. To run it, the project asks again.",
+                    _ => "<strong>Done.</strong> It ran on {h}.",
+                }
+                .replace("{h}", &esc(&host));
+                let note = r.done_note.as_deref().filter(|n| !n.is_empty()).map(|n| format!("<p class=\"done-note\">{}</p>", esc(n))).unwrap_or_default();
+                format!("<p class=\"done-line\">{what} {} reported it itself.</p>{note}", esc(&host))
+            }
+            Some(at) => {
+                let who = match r.done_by.as_deref() {
+                    Some(b) if b.starts_with("web:") => "You marked it as run".to_string(),
+                    Some(b) => format!("{} closed it as run", esc(b)),
+                    None => "Marked as run".to_string(),
+                };
+                let note = r.done_note.as_deref().filter(|n| !n.is_empty()).map(|n| format!("<p class=\"done-note\">{}</p>", esc(n))).unwrap_or_default();
+                format!("<p class=\"done-line\"><strong>Done.</strong> It ran on {}. {who} at {}.</p>{note}", esc(&host), time(at))
+            }
+            None => format!("<p class=\"done-note\">{}</p>", esc(r.message.as_deref().unwrap_or(""))),
+        };
+        let _ = write!(
+            body,
+            "<div class=\"ap-head\">{}<h1>Run {} as root on {}</h1>{}{}{said}",
+            ap_for(&project),
+            mono(&script),
+            esc(&host),
+            root_status(&r),
+            says(&project, r.why.as_deref())
+        );
         if r.waits_on_host(now_ms()) {
+            // A host that reports how its steps end closes this one itself within a minute or so;
+            // the button is only for a host that hasn't reported in three minutes (auth, 30 Dec).
+            // Folded away there, not gone: a step its host leaves at `shown` (a closed terminal, a
+            // reboot during the run, a record it couldn't write) never closes itself.
+            let after = if crate::worker::reports_endings(&r.host, now_ms()) {
+                format!(
+                    "<p class=\"muted m-8-0-0\">{h} reports by itself when the step has run or failed: reload this page a minute or so later to see it.</p><details class=\"m-8-0-0\"><summary>Ran it, and this page doesn't say so?</summary>{}</details>",
+                    done_form(id, &host),
+                    h = esc(&host)
+                )
+            } else {
+                format!(
+                    "<p class=\"muted m-8-0-0\">{h} hasn't reported how its steps end in the last 3 minutes, so this page may not learn that it ran. Press this once it has:</p>{}",
+                    done_form(id, &host),
+                    h = esc(&host)
+                )
+            };
             let _ = write!(
                 body,
-                "<div class=\"block\"><p>Nothing has run yet. On {h} itself, run this, read what it shows, and type the short code from this page there:</p>{}{}</div>",
+                "<div class=\"block\"><p>Nothing has run yet. On {h} itself, run this, read what it shows, and type the short code from this page there:</p>{}{after}</div>",
                 run_line(),
-                done_form(id, &host),
                 h = esc(&host)
             );
         }
@@ -1591,28 +1863,41 @@ async fn root_step_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath
 
     let _ = write!(
         body,
-        "<div class=\"ap-head\"><h1>Run {} as root on {}</h1>{}<p>{} asked for this at {}. Root step #{id} for {}.</p>{unreadable}</div>",
+        "<div class=\"ap-head\">{}<h1>Run {} as root on {}</h1>{}{}<p>{} asked for this at {}. Root step #{id} for {}.</p>{unreadable}</div>",
+        ap_for(&project),
         mono(&script),
         esc(&host),
-        status("warn", "wait", "Waiting for you"),
+        match &gate {
+            db::AfterDeployment::Ready => status("warn", "wait", "Waiting for you"),
+            db::AfterDeployment::Waiting(n, _) => status("quiet", "wait", &format!("Waits for deployment {n}")),
+            db::AfterDeployment::Ended(n, _) => status("bad", "bad", &format!("Deployment {n} didn't deploy")),
+        },
+        says(&project, r.why.as_deref()),
         esc(&asker(&r.requested_by, &w.cfg.approver)),
         time(r.created_ms),
         esc(&project)
     );
-    // A phone shows them in the o1..o7 order: what runs as root, then the window and what
-    // happens after, then Approve pinned at the foot.
-    body.push_str("<div class=\"ap-grid\"><div class=\"ap-main\">");
-    body.push_str(&root_facts(&r, st.as_ref(), &repo, last.as_deref(), " o1"));
+    // The decision comes first, under the head: the tick when the script can't all be
+    // shown, then Approve and Reject. The script and its facts follow, to read as far as wanted.
+    // A phone shows the rest in the o1..o2 order: what runs as root, then the window and what
+    // happens after.
+    let mut main = String::from("<div class=\"ap-grid\"><div class=\"ap-main\">");
+    main.push_str(&root_facts(&r, st.as_ref(), &repo, last.as_deref(), " o1"));
     let mut ack_needed = false;
     if let Some(s) = &st {
         let c = root_script(&w, &r, s, &repo, last.as_deref()).await;
-        body.push_str(&root_script_html(&c, s, last.as_deref(), root_step_link(&repo, last.as_deref(), s), " o1"));
+        main.push_str(&root_script_html(&c, s, last.as_deref(), root_step_link(&repo, last.as_deref(), s), " o1"));
         ack_needed = needs_ack(&c) && !keys.is_empty();
-        if ack_needed {
-            body.push_str("<label class=\"ack o1\" for=\"ack\"><input type=\"checkbox\" id=\"ack\"> I have read the whole script, and everything it runs, another way</label>");
-        }
     }
-    body.push_str("</div><aside class=\"ap-side\" aria-label=\"Decision\">");
+    let mut decide = String::from("<section class=\"decide\" aria-label=\"Decision\">");
+    // No tick while there is nothing to approve yet (a deployment it waits for).
+    if ack_needed && matches!(gate, db::AfterDeployment::Ready) {
+        decide.push_str(
+            "<label class=\"ack\" for=\"ack\"><input type=\"checkbox\" id=\"ack\"> I accept this script on its summary and its review, without reading all of it</label>",
+        );
+    }
+    main.push_str("</div><aside class=\"ap-side\" aria-label=\"Before approving\">");
+    let body_before = std::mem::replace(&mut body, main);
     let not_after = st.as_ref().map(|s| (s.not_after * 1000) as i64);
     let window = match not_after {
         Some(to) => {
@@ -1647,23 +1932,40 @@ async fn root_step_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath
     );
     let reject_btn = "<div class=\"row\"><button class=\"house-btn\" id=\"rejectBtn\">Reject</button></div>";
     let live_region = "<div class=\"expires\" id=\"expires\" aria-live=\"polite\">";
+    // No approve button until the deployment it waits for has deployed; the reject stays.
+    let gate_words = match &gate {
+        db::AfterDeployment::Ready => None,
+        db::AfterDeployment::Waiting(n, _) => {
+            Some(format!("<p>It needs <a href=\"/d/{n}\">deployment {n}</a> live on {h} first. Once that says Deployed, reload this page to approve.</p>", h = esc(&host)))
+        }
+        db::AfterDeployment::Ended(n, o) => {
+            Some(format!("<p><a href=\"/d/{n}\">Deployment {n}</a> ended {}, so this step can't be approved. Reject it; the project asks again.</p>", esc(outcome_words(o))))
+        }
+    };
     match (not_after, keys.is_empty()) {
-        (_, true) => body.push_str(
-            "<div class=\"warn-box o7\">No passkey is registered yet. <a href=\"/passkeys\">Register one</a>; it counts for root steps only once it is added to the host's root keys, on the host itself, never from this page.</div>",
+        _ if gate_words.is_some() => {
+            let _ = write!(decide, "<div class=\"actions panel unpinned\" {common}><div id=\"actBody\" tabindex=\"-1\">{}</div>{reject_btn}{live_region}</div></div>", gate_words.unwrap_or_default());
+        }
+        (_, true) => decide.push_str(
+            "<div class=\"warn-box\">No passkey is registered yet. <a href=\"/passkeys\">Register one</a>; it counts for root steps only once it is added to the host's root keys, on the host itself, never from this page.</div>",
         ),
         (Some(to), false) => {
             let disabled = if ack_needed { " disabled" } else { "" };
             let _ = write!(
-                body,
-                "<div class=\"actions panel o7 unpinned\" {common} data-challenge=\"{}\"><div id=\"actBody\" tabindex=\"-1\"><button class=\"house-btn house-btn-primary w-full\" id=\"approveBtn\"{disabled}><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span id=\"approveLabel\">Approve with passkey</span></button></div>{reject_btn}<noscript><p class=\"warn-box\">Approving needs JavaScript and your passkey: turn JavaScript on for this page.</p></noscript>{live_region}Approval window closes at {}.</div></div>",
+                decide,
+                "<div class=\"actions panel unpinned\" {common} data-challenge=\"{}\"><div id=\"actBody\" tabindex=\"-1\"><button class=\"house-btn house-btn-primary w-full\" id=\"approveBtn\"{disabled}><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span id=\"approveLabel\">Approve with passkey</span></button></div>{reject_btn}<noscript><p class=\"warn-box\">Approving needs JavaScript and your passkey: turn JavaScript on for this page.</p></noscript>{live_region}Approval window closes at {}.</div></div>",
                 passkey::challenge_for(&r.statement),
                 time(to)
             );
         }
         (None, false) => {
-            let _ = write!(body, "<div class=\"actions panel o7\" {common}><div id=\"actBody\" tabindex=\"-1\"></div>{reject_btn}{live_region}</div></div>");
+            let _ = write!(decide, "<div class=\"actions panel unpinned\" {common}><div id=\"actBody\" tabindex=\"-1\"></div>{reject_btn}{live_region}</div></div>");
         }
     }
+    decide.push_str("</section>");
+    let rest = std::mem::replace(&mut body, body_before);
+    body.push_str(&decide);
+    body.push_str(&rest);
     body.push_str("</aside></div></main>");
     page(mesh_nav(&w).await, &format!("Approve root step {id}"), "deploys", wait_n, &who(&h), &body).into_response()
 }
@@ -1679,10 +1981,11 @@ async fn root_step_view(State(w): State<Web>, UrlPath(id): UrlPath<i64>) -> Resp
             let Some(r) = db::root_steps(c, Some(id), 1)?.into_iter().next() else { return Ok(None) };
             let repo = db::project(c, &r.project)?.map(|p| p.repo).unwrap_or_default();
             let last = db::last_root_commit(c, &r.project, &r.host, &r.script, r.id)?;
-            Ok(Some((r, repo, last, db::passkeys(c)?)))
+            let gate = db::root_step_gate(c, &r)?;
+            Ok(Some((r, repo, last, db::passkeys(c)?, gate)))
         })
         .await;
-    let (r, repo, last, keys) = match found {
+    let (r, repo, last, keys, gate) = match found {
         Ok(Some(x)) => x,
         Ok(None) => return jerr(StatusCode::NOT_FOUND, "no such root step"),
         Err(e) => return jerr(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -1696,6 +1999,10 @@ async fn root_step_view(State(w): State<Web>, UrlPath(id): UrlPath<i64>) -> Resp
             "message": r.message,
             "requested_by": r.requested_by,
             "created_ms": r.created_ms,
+            "after_deployment": r.after_deployment,
+            // The deployment it waits for before it can be approved, or that ended so it can't be.
+            "waits_for_deployment": match &gate { db::AfterDeployment::Waiting(n, _) => Some(*n), _ => None },
+            "deployment_failed": match &gate { db::AfterDeployment::Ended(n, _) => Some(*n), _ => None },
             "project": st.project,
             "host": st.host,
             "commit": st.commit,
@@ -1749,6 +2056,11 @@ async fn approve_root_step(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlP
             if r.state != "waiting_approval" {
                 anyhow::bail!("this root step is no longer waiting");
             }
+            match db::root_step_gate(c, &r)? {
+                db::AfterDeployment::Ready => {}
+                db::AfterDeployment::Waiting(n, _) => anyhow::bail!("this step waits for deployment {n}: approve it once deployment {n} has deployed"),
+                db::AfterDeployment::Ended(n, o) => anyhow::bail!("deployment {n} ended {o}, so this step can't be approved; reject it"),
+            }
             match gshank_statement::RootStep::parse(&r.statement) {
                 Ok(x) if x.not_after > now_ms() / 1000 + 30 => {}
                 _ => anyhow::bail!("the approval window has closed; ask for the step again"),
@@ -1786,7 +2098,8 @@ async fn root_step_done(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath
     let by = format!("web:{}", who(&h));
     match w.app.blocking(move |c| db::mark_root_step_done(c, id, &by, now_ms())).await {
         Ok(true) => noted((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/r/{id}"))]).into_response(), format!("root step {id} marked as run on its host")),
-        Ok(false) => plain(StatusCode::CONFLICT, "That root step isn't waiting on its host."),
+        // Already run, or the host reported it first (a second tap, or a page left open): its own page says which.
+        Ok(false) => (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/r/{id}"))]).into_response(),
         Err(e) => plain(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     }
 }
@@ -1915,7 +2228,7 @@ async fn build_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath<i64
             for e in &mine {
                 let _ = write!(
                     lines,
-                    "<li><span class=\"muted\">{}{}</span><code class=\"run-line\">gshank deploy {} --build {}</code></li>",
+                    "<li><span class=\"muted\">{}{}</span><code class=\"run-line\">gshank deploy {} --build {} --why &quot;&lt;what it does, in one sentence&gt;&quot;</code></li>",
                     esc(&capital(&e.host)),
                     if e.gated { ", with your passkey" } else { "" },
                     esc(&e.name),
@@ -1940,7 +2253,7 @@ async fn build_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath<i64
         "<section class=\"panel\" aria-labelledby=\"log-h\"><div class=\"panel-head\"><h2 id=\"log-h\">Build log</h2><span class=\"aside\">Text from the build, shown as text</span></div>{now}<pre class=\"log\" tabindex=\"0\" role=\"region\" aria-labelledby=\"log-h\"{live}>{}</pre></section>",
         esc(b.message.as_deref().unwrap_or(""))
     );
-    if let Some(t) = b.toolchain.as_deref() {
+    if let Some(t) = b.toolchain.as_deref().filter(|t| !t.is_empty()) {
         let _ = write!(
             body,
             "<section class=\"panel\" aria-labelledby=\"tc-h\"><div class=\"panel-head\"><h2 id=\"tc-h\">Toolchain</h2><span class=\"aside\">For rebuilding this release exactly</span></div><pre class=\"log\" tabindex=\"0\" role=\"region\" aria-labelledby=\"tc-h\">{}</pre></section>",
@@ -2089,6 +2402,17 @@ struct Flags<'a> {
     files_changed: bool,
     /// The changes in this release couldn't be read from the mirror.
     changes_unread: bool,
+    /// The release's commit isn't on `main` in the mirror: the branches that hold it.
+    off_main: Option<Vec<String>>,
+}
+
+/// The branches holding a release's commit when `main` isn't one of them; `None` when it's on
+/// main or the build host didn't say.
+fn off_main(c: &Result<Changes, String>) -> Option<Vec<String>> {
+    match c {
+        Ok(Changes { branches: Some(b), .. }) if !b.iter().any(|n| n == "main") => Some(b.clone()),
+        _ => None,
+    }
 }
 
 /// The flags block under the approval page's one-line summary: one line per flag that
@@ -2134,6 +2458,14 @@ fn release_flags(f: &Flags) -> String {
         if on {
             inner.push_str(&format!("<div>{}</div>", esc(line)));
         }
+    }
+    if let Some(branches) = &f.off_main {
+        let from =
+            if branches.is_empty() { "no branch held it at the mirror's last fetch (deleted or force-pushed?)".to_string() } else { format!("built from {}", branches.join(", ")) };
+        inner.push_str(&format!(
+            "<div><b>Not on main</b>: this release's commit wasn't on main at the mirror's last fetch; {}. Approve it only if you mean to run a branch here.</div>",
+            esc(&from)
+        ));
     }
     if let Some((other, state)) = &f.gate {
         inner.push_str(&format!("<div><b>Needs the same build healthy on {}:</b> {}</div>", esc(other), esc(state)));
@@ -2653,11 +2985,13 @@ async fn approve_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath<i
     if d.state != "waiting_approval" {
         let _ = write!(
             body,
-            "<div class=\"ap-head\"><h1>{} {} on {}</h1>{}<p>{}</p></div>",
+            "<div class=\"ap-head\">{}<h1>{} {} on {}</h1>{}{}<p>{}</p></div>",
+            ap_for(&env.project),
             esc(&env.project),
             mono(&d.release),
             esc(&host),
             outcome_status(&d),
+            says(&env.project, d.why.as_deref()),
             esc(d.message.as_deref().unwrap_or(""))
         );
         if waiting_for_you(&d) {
@@ -2694,13 +3028,15 @@ async fn approve_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath<i
     let newer = newer_tag(w.app.blocking(move |c| db::newer_waiting(c, &e2, id2)).await.unwrap_or(None));
     let _ = write!(
         body,
-        "<div class=\"ap-head\"><h1>{} {} {} <svg class=\"i\" role=\"img\" aria-label=\"to\"><use href=\"#i-arrow\"/></svg> {}, {}</h1>{}<p>{} asked for this at {}.{replaces}</p><p class=\"ident\">{}.</p>{newer}",
+        "<div class=\"ap-head\">{}<h1>{} {} {} <svg class=\"i\" role=\"img\" aria-label=\"to\"><use href=\"#i-arrow\"/></svg> {}, {}</h1>{}{}<p>{} asked for this at {}.{replaces}</p><p class=\"ident\">{}.</p>{newer}",
+        ap_for(&env.project),
         if hotfix { "Hotfix" } else { "Install" },
         esc(&env.project),
         mono(&release),
         esc(&host),
         when,
         status("warn", "wait", "Waiting for you"),
+        says(&env.project, d.why.as_deref()),
         esc(&asker(&d.requested_by, &w.cfg.approver)),
         time(d.created_ms),
         ident(&d)
@@ -2766,6 +3102,7 @@ async fn approve_page(State(w): State<Web>, h: HeaderMap, UrlPath(id): UrlPath<i
         host: &host,
         files_changed: matches!(&changes, Ok(c) if !c.deploy_files.is_empty()),
         changes_unread: !changes.is_ok(),
+        off_main: off_main(&changes),
     };
     body.push_str(&release_flags(&flags));
     body.push_str("</div><div class=\"ap-grid\"><div class=\"ap-main\">");
@@ -3080,10 +3417,25 @@ fn keys_for(c: &rusqlite::Connection, credential_id: &str) -> anyhow::Result<Vec
 
 /// Is the stored statement still exactly what the target expects next? If another deploy
 /// reached the machine since the page loaded, sending this one would only be refused there.
+/// How long Approve waits for the machine to say it is still where the page left it: under
+/// nginx's 60 s `proxy_read_timeout`, so a slow machine gets its own words, not a 504 that the
+/// sign-in proxy shows as "Sign-in unavailable". Nothing is sent when it runs out.
+pub const STILL_CURRENT_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+
 async fn still_current(w: &Web, id: i64) -> Result<(), String> {
-    let _permit = w.ssh.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+    match tokio::time::timeout(STILL_CURRENT_WAIT, still_current_now(w, id)).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("the machine didn't answer within {} s, so nothing was sent and nothing changed; approve again in a minute", STILL_CURRENT_WAIT.as_secs())),
+    }
+}
+
+async fn still_current_now(w: &Web, id: i64) -> Result<(), String> {
+    let permit = w.ssh.clone().acquire_owned().await.map_err(|e| e.to_string())?;
     let w2 = w.clone();
+    // The permit goes with the blocking call: when Approve stops waiting, the ssh it started runs
+    // on, and must keep counting against the limit until it ends.
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _permit = permit;
         let c = w2.app.db.lock().unwrap_or_else(|e| e.into_inner());
         let d = db::deployments(&c, Some(id), 1)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no deployment {id}"))?;
         let env = db::env(&c, &d.env)?.ok_or_else(|| anyhow::anyhow!("its env is gone"))?;
@@ -3221,6 +3573,13 @@ fn hex(b: &[u8]) -> String {
 
 // --- Locks -------------------------------------------------------------------------------------
 
+/// The lock form's "For" drop-down, as the kit's house-drop (v3.4.0). `rid` is already escaped.
+fn lock_period(rid: &str) -> String {
+    format!(
+        "<label class=\"for\" for=\"hours-{rid}\">For</label><span class=\"house-drop\"><select id=\"hours-{rid}\" class=\"hours house-select\"><option value=\"1\">1 hour</option><option value=\"6\">6 hours</option><option value=\"24\" selected>1 day</option><option value=\"72\">3 days</option><option value=\"168\">1 week</option><option value=\"720\">30 days</option></select></span>"
+    )
+}
+
 async fn locks_page(State(w): State<Web>, h: HeaderMap) -> Response {
     let found = w.app.blocking(|c| Ok((db::envs(c)?, db::passkeys(c)?, db::waiting_count(c)?))).await;
     let (envs, keys, wait) = match found {
@@ -3283,8 +3642,16 @@ async fn locks_page(State(w): State<Web>, h: HeaderMap) -> Response {
                 if keys.is_empty() {
                     body.push_str("<p class=\"muted mt-10\"><a href=\"/passkeys\">Register a passkey</a> to lock or unlock from here.</p>");
                 } else if v.frozen {
-                    body.push_str("<p class=\"muted mt-10\">A freeze can only be lifted on the machine itself. On it, run:</p>");
-                    let _ = write!(body, "<code class=\"run-line\">sudo rm /services/greenshank-receive/freeze/{}</code>", esc(&env.name));
+                    // The machine says only that it is frozen: by this env's file, or by `all`, which
+                    // freezes every env on it. Both lines, each saying what it lifts.
+                    body.push_str("<p class=\"muted mt-10\">A freeze can only be lifted on the machine itself, by removing its file. An env stays frozen while either its own file or all is there, so if the list shows both, remove both. See which is there:</p>");
+                    body.push_str("<code class=\"run-line\">ls /services/greenshank-receive/freeze/</code>");
+                    let _ = write!(
+                        body,
+                        "<p class=\"muted mt-10\">If it lists {0}, this removes {0}'s own freeze:</p><code class=\"run-line\">sudo rm /services/greenshank-receive/freeze/{0}</code>",
+                        esc(&env.name)
+                    );
+                    body.push_str("<p class=\"muted mt-10\">If it lists all, this removes the freeze on the whole machine (an env with its own file stays frozen):</p><code class=\"run-line\">sudo rm /services/greenshank-receive/freeze/all</code>");
                 } else {
                     body.push_str("<div class=\"form-row lock-form\">");
                     if v.locked.is_some() {
@@ -3295,8 +3662,9 @@ async fn locks_page(State(w): State<Web>, h: HeaderMap) -> Response {
                     }
                     let _ = write!(
                         body,
-                        "<label class=\"form-label basis-full\" for=\"reason-{rid}\">Lock for a reason (letters A–Z, digits and punctuation), for example a clean-run period</label><input id=\"reason-{rid}\" class=\"reason\" maxlength=\"200\"><label class=\"for\" for=\"hours-{rid}\">For</label><select id=\"hours-{rid}\" class=\"hours\"><option value=\"1\">1 hour</option><option value=\"6\">6 hours</option><option value=\"24\" selected>1 day</option><option value=\"72\">3 days</option><option value=\"168\">1 week</option><option value=\"720\">30 days</option></select><button class=\"house-btn prepare\" data-action=\"lock\">Prepare lock<span class=\"sr\"> for {rid}</span></button></div>",
-                        rid = esc(&env.name)
+                        "<label class=\"form-label basis-full\" for=\"reason-{rid}\">Lock for a reason (letters A–Z, digits and punctuation), for example a clean-run period</label><input id=\"reason-{rid}\" class=\"reason\" maxlength=\"200\">{period}<button class=\"house-btn prepare\" data-action=\"lock\">Prepare lock<span class=\"sr\"> for {rid}</span></button></div>",
+                        rid = esc(&env.name),
+                        period = lock_period(&esc(&env.name))
                     );
                     body.push_str("<div class=\"sign\" hidden><pre class=\"log stmt-text\"></pre><button class=\"house-btn house-btn-primary sign-btn\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-token\"/></svg><span>Sign with passkey</span></button></div><div class=\"lock-out mt-10\" aria-live=\"polite\" tabindex=\"-1\"></div>");
                 }
@@ -4041,6 +4409,14 @@ async fn keys_for_pinned(w: &Web, credential_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_drop_downs_are_house_drops() {
+        for html in [super::filter_form("/builds", None, &["a".into()]), super::lock_period("prod-hello")] {
+            let (open, close) = (html.matches("<select").count(), html.matches("</select></span>").count());
+            assert!(open == 1 && close == 1 && html.contains("<span class=\"house-drop\"><select") && html.contains("house-select"), "{html}");
+        }
+    }
+
     use super::*;
 
     /// A small kit in a temp folder, laid out as a deploy fills `theme_dir`.
@@ -4092,6 +4468,183 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("kit-theme.js"), &p).unwrap();
         let e = format!("{:#}", Kit::load(d.path()).unwrap_err());
         assert!(e.contains("not a plain file"), "{e}");
+    }
+
+    /// A shared kit's release `releases/<tag>` under `top`, laid out as the kit's deploy fills
+    /// it under the default `theme_names`, with `extra` added to its SHA256SUMS as given.
+    fn house_release(top: &Path, tag: &str, shell: &str, extra: &str) {
+        let k = top.join("releases").join(tag).join("kit");
+        let mut sums = String::new();
+        for (rel, body) in [
+            ("kit.css", "@font-face { src: url(\"fonts/a-latin.woff2\"); }\n.dot { background: url(birds/mon.svg); }\n"),
+            ("kit-theme.js", "/* pre-paint */"),
+            ("kit.js", shell),
+            ("fonts/a-latin.woff2", "wOF2...."),
+            ("fonts/OFL-a.txt", "licence"),
+            ("birds/greenshank.svg", "<svg>g</svg>"),
+            ("birds/mon.svg", "<svg>c</svg>"),
+        ] {
+            std::fs::create_dir_all(k.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(k.join(rel), body).unwrap();
+            sums += &format!("{}  {rel}\n", hex(&Sha256::digest(body.as_bytes())));
+        }
+        std::fs::write(k.join("SHA256SUMS"), sums + extra).unwrap();
+    }
+
+    fn point(top: &Path, tag: &str) {
+        let tmp = top.join("current.new");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(format!("releases/{tag}"), &tmp).unwrap();
+        std::fs::rename(&tmp, top.join("current")).unwrap();
+    }
+
+    #[test]
+    fn a_shared_kit_is_read_by_its_sums_under_its_own_names() {
+        let d = tempfile::tempdir().unwrap();
+        house_release(d.path(), "v3.3.2", "/* shell 3.3.2 */", "");
+        let k = Kit::load_house(&d.path().join("releases/v3.3.2/kit"), &ThemeNames::default()).unwrap();
+        assert_eq!(k.js, "/* shell 3.3.2 */");
+        assert_eq!(k.theme_js, "/* pre-paint */");
+        assert!(k.css.contains(&format!("url(\"fonts/a-latin.woff2?v={}\")", k.v)), "{}", k.css);
+        assert_eq!(k.fonts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a-latin.woff2"], "the licence is checked, not served");
+        assert_eq!(k.bird(), b"<svg>g</svg>");
+    }
+
+    #[test]
+    fn a_shared_kit_that_fails_its_sums_or_limits_is_refused_and_says_why() {
+        let sum0 = "0".repeat(64);
+        for (name, extra, want) in [
+            ("a changed file", "", "doesn't match its sum"),
+            ("a listed file missing", &*format!("{sum0}  birds/gone.svg\n"), "birds/gone.svg is missing"),
+            ("a path going up", &*format!("{sum0}  ../x\n"), "is not allowed"),
+            ("a hidden part", &*format!("{sum0}  fonts/.x\n"), "is not allowed"),
+            ("an absolute path", &*format!("{sum0}  /etc/passwd\n"), "is not allowed"),
+            ("a binary marker", &*format!("{sum0} *x\n"), "is not `<sum>  <path>`"),
+            ("an upper-case sum", &*format!("{}  x\n", "A".repeat(64)), "not a lowercase sha256"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            house_release(d.path(), "t", "/* shell */", extra);
+            let kit = d.path().join("releases/t/kit");
+            if name == "a changed file" {
+                std::fs::write(kit.join("kit.js"), "/* changed */").unwrap();
+            }
+            let e = format!("{:#}", Kit::load_house(&kit, &ThemeNames::default()).unwrap_err());
+            assert!(e.contains(want), "{name}: {e}");
+        }
+        // A listed file that is a link is refused, even with the right sum.
+        let d = tempfile::tempdir().unwrap();
+        house_release(d.path(), "t", "/* pre-paint */", "");
+        let kit = d.path().join("releases/t/kit");
+        std::fs::remove_file(kit.join("kit.js")).unwrap();
+        std::os::unix::fs::symlink(kit.join("kit-theme.js"), kit.join("kit.js")).unwrap();
+        assert!(format!("{:#}", Kit::load_house(&kit, &ThemeNames::default()).unwrap_err()).contains("not a plain file"));
+        // More files than the limit.
+        let d = tempfile::tempdir().unwrap();
+        let empty = hex(&Sha256::digest(b""));
+        let many: String = (0..=HOUSE_KIT_FILES).map(|i| format!("{empty}  f{i}\n")).collect();
+        house_release(d.path(), "t", "/* shell */", &many);
+        let kit = d.path().join("releases/t/kit");
+        for i in 0..=HOUSE_KIT_FILES {
+            std::fs::write(kit.join(format!("f{i}")), "").unwrap();
+        }
+        let e = format!("{:#}", Kit::load_house(&kit, &ThemeNames::default()).unwrap_err());
+        assert!(e.contains("more than 200 files"), "{e}");
+    }
+
+    #[test]
+    fn a_shared_kit_is_followed_and_a_bad_one_keeps_the_last_good() {
+        let d = tempfile::tempdir().unwrap();
+        let h = HouseKit { dir: d.path().to_path_buf(), names: ThemeNames::default(), seen: Mutex::default() };
+        // No link yet: nothing from it (theme_dir's would be used).
+        assert!(h.now().is_none());
+        house_release(d.path(), "v3.3.0", "/* 3.3.0 */", "");
+        house_release(d.path(), "v3.3.2", "/* 3.3.2 */", "");
+        point(d.path(), "v3.3.0");
+        assert_eq!(h.now().unwrap().js, "/* 3.3.0 */");
+        // A deploy moves the link: the next request serves the new set, no restart.
+        point(d.path(), "v3.3.2");
+        let k2 = h.now().unwrap();
+        assert_eq!(k2.js, "/* 3.3.2 */");
+        // A release whose files don't match its sums is not used: the last good one stays.
+        house_release(d.path(), "bad", "/* bad */", "");
+        std::fs::write(d.path().join("releases/bad/kit/kit.js"), "/* tampered */").unwrap();
+        point(d.path(), "bad");
+        assert!(std::ptr::eq(h.now().unwrap(), k2));
+        // A rollback to a release seen before is the same set, not read again.
+        std::fs::write(d.path().join("releases/v3.3.0/kit/kit.js"), "/* changed later */").unwrap();
+        point(d.path(), "v3.3.0");
+        assert_eq!(h.now().unwrap().js, "/* 3.3.0 */");
+        // A link that isn't releases/<name> is refused the same way.
+        std::os::unix::fs::symlink("/etc", d.path().join("elsewhere")).unwrap();
+        std::fs::rename(d.path().join("elsewhere"), d.path().join("current")).unwrap();
+        assert_eq!(h.now().unwrap().js, "/* 3.3.0 */");
+    }
+
+    #[test]
+    fn a_shared_kit_is_found_under_the_configured_theme_names() {
+        let d = tempfile::tempdir().unwrap();
+        house_release(d.path(), "t", "/* shell */", "");
+        let kit = d.path().join("releases/t/kit");
+        let names = ThemeNames { css: "site.css".into(), before_paint: "site-theme.js".into(), js: "ui/site.js".into() };
+        let mut sums = String::new();
+        for (from, to) in [("kit.css", "site.css"), ("kit-theme.js", "site-theme.js"), ("kit.js", "ui/site.js")] {
+            std::fs::create_dir_all(kit.join(to).parent().unwrap()).unwrap();
+            std::fs::rename(kit.join(from), kit.join(to)).unwrap();
+            sums += &format!("{}  {to}\n", hex(&Sha256::digest(std::fs::read(kit.join(to)).unwrap())));
+        }
+        let rest: String =
+            std::fs::read_to_string(kit.join("SHA256SUMS")).unwrap().lines().filter(|l| !l.ends_with("kit.css") && !l.ends_with(".js")).map(|l| format!("{l}\n")).collect();
+        std::fs::write(kit.join("SHA256SUMS"), sums + &rest).unwrap();
+        let k = Kit::load_house(&kit, &names).unwrap();
+        assert_eq!((k.js.as_str(), k.theme_js.as_str()), ("/* shell */", "/* pre-paint */"));
+        assert!(k.css.contains(".dot"), "{}", k.css);
+        // Under the defaults, the same set lacks the served names.
+        let e = format!("{:#}", Kit::load_house(&kit, &ThemeNames::default()).unwrap_err());
+        assert!(e.contains("SHA256SUMS doesn't list kit.css (named by [web] theme_names)"), "{e}");
+        // Followed from server.toml's settings, the same names are used.
+        point(d.path(), "t");
+        let cfg = WebConfig {
+            socket: "/run/gshank/web.sock".into(),
+            socket_group: None,
+            origin: "https://greenshank.example.com".into(),
+            approver: "alice".into(),
+            house_apps: None,
+            theme_dir: None,
+            house_kit: Some(d.path().to_path_buf()),
+            theme_names: names,
+            every_session_projects: vec![],
+        };
+        assert_eq!(house_kit(&cfg).unwrap().now().unwrap().js, "/* shell */");
+    }
+
+    /// A followed `house_kit` release whose SHA256SUMS doesn't list the configured stylesheet
+    /// is not used, whole: the kit before it stays, or with none before it, theme_dir's kit or
+    /// the plain look (`Web::kit` falls back when this gives None).
+    #[test]
+    fn followed_house_kit_release_missing_the_configured_stylesheet_keeps_the_old_kit_or_the_plain_look() {
+        let unlisted = |top: &Path, tag: &str| {
+            house_release(top, tag, &format!("/* {tag} */"), "");
+            let sums = top.join("releases").join(tag).join("kit/SHA256SUMS");
+            let kept: String = std::fs::read_to_string(&sums).unwrap().lines().filter(|l| !l.ends_with("  kit.css")).map(|l| format!("{l}\n")).collect();
+            std::fs::write(sums, kept).unwrap();
+        };
+        // With a good release before it: the good one stays.
+        let d = tempfile::tempdir().unwrap();
+        let h = HouseKit { dir: d.path().to_path_buf(), names: ThemeNames::default(), seen: Mutex::default() };
+        house_release(d.path(), "good", "/* good */", "");
+        point(d.path(), "good");
+        let good = h.now().unwrap();
+        unlisted(d.path(), "nocss");
+        point(d.path(), "nocss");
+        assert!(std::ptr::eq(h.now().unwrap(), good), "the kit before it stays");
+        let e = h.seen.lock().unwrap().failed.as_ref().unwrap().1.clone();
+        assert!(e.contains("SHA256SUMS doesn't list kit.css (named by [web] theme_names)"), "{e}");
+        // The first release seen: nothing from the shared kit (theme_dir's or the plain look).
+        let d = tempfile::tempdir().unwrap();
+        let h = HouseKit { dir: d.path().to_path_buf(), names: ThemeNames::default(), seen: Mutex::default() };
+        unlisted(d.path(), "nocss");
+        point(d.path(), "nocss");
+        assert!(h.now().is_none());
     }
 
     #[test]
@@ -4213,6 +4766,7 @@ mod tests {
             host: "Web1",
             files_changed: false,
             changes_unread: false,
+            off_main: None,
         };
         extra(&mut f);
         f
@@ -4271,6 +4825,24 @@ mod tests {
         assert!(html.contains("1234"), "the size: {html}");
         let html = fetch_section(&[rec("a", "https://h/1", &"a".repeat(64), 1), rec("b", "https://h/2", &"b".repeat(64), 2)]);
         assert!(html.contains("2 files"), "{html}");
+    }
+
+    #[test]
+    fn a_release_off_main_is_flagged_with_its_branch() {
+        let with = |b: Option<Vec<&str>>| Ok(Changes { branches: b.map(|v| v.into_iter().map(str::to_string).collect()), ..Changes::default() });
+        assert_eq!(off_main(&with(Some(vec!["main", "x"]))), None);
+        assert_eq!(off_main(&with(None)), None, "a build host that doesn't say: no flag");
+        assert_eq!(off_main(&Err("boom".into())), None);
+        assert_eq!(off_main(&with(Some(vec!["research/<b>"]))), Some(vec!["research/<b>".to_string()]));
+        let mut f = flags(vec![], vec![], |_| {});
+        f.off_main = off_main(&with(Some(vec!["research/<b>"])));
+        let html = release_flags(&f);
+        assert!(html.contains("<b>Not on main</b>") && html.contains("built from research/&lt;b&gt;") && !html.contains("Routine"), "{html}");
+        f.off_main = Some(vec![]);
+        assert!(release_flags(&f).contains("no branch held it"));
+        // An older build host sends no branches: read as None, so no flag.
+        let old: Changes = serde_json::from_str(r#"{"commits":[],"commits_more":false,"deploy_diff":"","deploy_diff_truncated":false,"deploy_files":[],"dependencies":[],"dependencies_more":0,"dependencies_unknown":null}"#).unwrap();
+        assert_eq!(old.branches, None);
     }
 
     #[test]
@@ -4586,6 +5158,11 @@ mod tests {
             fetch: vec![],
             sha256: None,
             files: vec![],
+            check_fp: None,
+            checks: None,
+            line: None,
+            line_sig: None,
+            line_check: None,
         };
         assert_eq!(build_times(&b(0, Some(120_000), Some(1_440_000)), 0).as_deref(), Some("queued 2 min · ran 22 min"));
         assert_eq!(build_times(&b(0, Some(5_000), Some(65_000)), 0).as_deref(), Some("ran 1 min"));
@@ -4617,6 +5194,7 @@ mod tests {
             decided_ms: dec,
             finished_ms: f,
             seq: None,
+            why: None,
         };
         assert_eq!(deploy_times(&d(Some(180_000), Some(220_000), "deployed")).as_deref(), Some("waited 3 min for you · took 40 s"));
         assert_eq!(deploy_times(&d(None, Some(40_000), "deployed")).as_deref(), Some("took 40 s"));

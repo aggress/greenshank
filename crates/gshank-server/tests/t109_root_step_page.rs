@@ -52,7 +52,7 @@ fn the_page_shows_the_step_from_its_statement_with_the_passkey_challenge() {
     let st = statement(&w, id);
     assert!(p.contains(&format!("<h1>Run <span class=\"mono\">{ROOT_SCRIPT}</span> as root on Build1</h1>")), "{p}");
     assert!(p.contains("Waiting for you"));
-    assert!(p.contains("An agent (auth) asked for this at") && p.contains(&format!("Root step #{id} for shop.")), "{p}");
+    assert!(p.contains("An agent (api) asked for this at") && p.contains(&format!("Root step #{id} for shop.")), "{p}");
     for fact in [
         "<span class=\"muted\">Project</span><span>shop</span>".to_string(),
         "<span class=\"muted\">Host</span><span>Build1</span>".to_string(),
@@ -81,17 +81,20 @@ fn the_page_shows_the_step_from_its_statement_with_the_passkey_challenge() {
 }
 
 #[test]
-fn on_a_phone_what_runs_as_root_comes_before_the_window_and_approve_last() {
+fn the_decision_comes_first_then_what_runs_as_root_then_the_window() {
     let w = look();
     let p = ok(&w, &format!("/r/{}", w.root.unwrap()));
     let at = |m: &str| p.find(m).unwrap_or_else(|| panic!("no {m}"));
-    // Desktop: the step in the main column, the window and buttons in the side column (markup order).
-    assert!(at("<div class=\"ap-main\">") < at("id=\"step-h\"") && at("id=\"step-h\"") < at("<aside class=\"ap-side\""));
-    assert!(at("<aside class=\"ap-side\"") < at("Approval window") && at("Approval window") < at("id=\"approveBtn\""));
-    // Phone: the order classes (app.css lays the columns out by them below 860 px).
-    assert!(p.contains("<section class=\"panel o1\" aria-labelledby=\"step-h\">"), "the step is first on a phone");
+    // Whose it is and what it says it does, then Approve, above the script, on every screen.
+    assert!(at("<p class=\"ap-for\">") < at("<h1>") && at("<h1>") < at("class=\"says"));
+    assert!(p.contains("<span class=\"says-who\">Shop says:</span> <bdi>Gives the shop"), "the asker's sentence");
+    assert!(at("class=\"ap-head\"") < at("<section class=\"decide\"") && at("<section class=\"decide\"") < at("id=\"approveBtn\""));
+    assert!(at("id=\"approveBtn\"") < at("<div class=\"ap-main\">") && at("<div class=\"ap-main\">") < at("id=\"step-h\""));
+    assert!(at("id=\"step-h\"") < at("<aside class=\"ap-side\"") && at("<aside class=\"ap-side\"") < at("<h2>Approval window</h2>"));
+    // Phone: the order classes for the rest (app.css lays the columns out by them below 960 px).
+    assert!(p.contains("<section class=\"panel o1\" aria-labelledby=\"step-h\">"), "the step first on a phone");
     assert!(p.contains("<section class=\"panel side-panel o2\">"), "then the window and what happens after");
-    assert!(p.contains("<div class=\"actions panel o7 unpinned\""), "Approve last, after the script, not pinned over it");
+    assert!(p.contains("<div class=\"actions panel unpinned\""), "Approve not pinned over the script");
 }
 
 #[test]
@@ -162,7 +165,7 @@ fn a_step_sent_to_its_host_says_how_to_run_it_there() {
     let needs = o.split("id=\"needs-h\"").nth(1).unwrap().split("</section>").next().unwrap();
     assert!(
         needs.contains("<code class=\"run-line\">sudo gshank-apply-root run</code>")
-            && needs.contains("type the code from its page")
+            && needs.contains("type the short code below there")
             && needs.contains("<span class=\"count\">2</span>"),
         "{needs}"
     );
@@ -176,7 +179,9 @@ fn a_step_sent_to_its_host_says_how_to_run_it_there() {
     };
     let out = post(&format!("/r/{id}/done"));
     assert!(out.starts_with("HTTP/1.1 303") && out.contains(&format!("location: /r/{id}")), "{out}");
-    assert!(post(&format!("/r/{id}/done")).starts_with("HTTP/1.1 409"), "only once");
+    // A second tap changes nothing and lands on the step's page, which says it ran (not an error page).
+    let again = post(&format!("/r/{id}/done"));
+    assert!(again.starts_with("HTTP/1.1 303") && again.contains(&format!("location: /r/{id}")), "{again}");
     let o = ok(&w, "/");
     assert!(!o.contains("<code class=\"run-line\">") && o.contains("<span class=\"sr\">, 1 waiting for you</span>"), "off Needs you");
     assert!(ok(&w, &format!("/r/{id}")).contains("Run on Build1"));
@@ -198,7 +203,10 @@ fn a_sent_step_whose_window_closed_waits_no_more() {
     write!(s, "POST /r/{old}/done HTTP/1.1\r\nHost: g\r\nConnection: close\r\nRemote-User: alice\r\nOrigin: {ORIGIN}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n")
         .unwrap();
     let out = answer::answer(&mut s);
-    assert!(out.starts_with("HTTP/1.1 409"), "{out}");
+    // It lands on the step's own page, which says its window closed; nothing is recorded.
+    assert!(out.starts_with("HTTP/1.1 303") && out.contains(&format!("location: /r/{old}")), "{out}");
+    let done: Option<i64> = db(&w).query_row("SELECT done_ms FROM root_steps WHERE id = ?1", [old], |r| r.get(0)).unwrap();
+    assert_eq!(done, None, "not marked run");
     assert!(!ok(&w, &format!("/r/{old}")).contains("Run on Build1"));
 }
 
@@ -225,9 +233,9 @@ fn the_page_shows_the_script_itself_with_hidden_characters_made_visible() {
     assert!(!s.contains("Binary files"), "{s}");
     // Zero-width, bidi, tag and odd spaces show as escapes.
     assert!(s.contains("a\\u{200b}b\\u{2066}c\\u{e0041}d\\u{a0}e\\u{2028}f"), "{s}");
-    // On a phone it comes straight after what runs, before the window and Approve.
+    // On a phone it comes straight after what runs, before the window; Approve is above it all.
     assert!(p.contains("<section class=\"panel diff-panel o1\" aria-labelledby=\"script-h\">"));
-    assert!(p.find("id=\"script-h\"").unwrap() < p.find("id=\"approveBtn\"").unwrap());
+    assert!(p.find("id=\"approveBtn\"").unwrap() < p.find("id=\"script-h\"").unwrap());
 }
 
 #[test]
@@ -242,11 +250,10 @@ fn a_second_run_shows_what_changed_in_the_script_since_the_last_one_sent() {
     c.execute("UPDATE root_steps SET commit_id = ?2, state = 'finished', outcome = 'root_step_waiting' WHERE id = ?1", rusqlite::params![first, c1]).unwrap();
     let project: String = c.query_row("SELECT project FROM root_steps WHERE id = ?1", [first], |r| r.get(0)).unwrap();
     let made = now_ms();
-    let (id, _) = gshank_server::db::new_root_step(&c, &project, "build1", &c2, ROOT_SCRIPT, "--check", "auth", made, |id| {
-        root_statement(id, &project, &c2, ROOT_SCRIPT, &["--check"], made)
-    })
-    .unwrap()
-    .unwrap();
+    let (id, _) =
+        gshank_server::db::new_root_step(&c, &project, "build1", &c2, ROOT_SCRIPT, "--check", "api", made, |id| root_statement(id, &project, &c2, ROOT_SCRIPT, &["--check"], made))
+            .unwrap()
+            .unwrap();
     let p = ok(&w, &format!("/r/{id}"));
     let s = script_panel(&p);
     assert!(s.contains(&format!("what changed since <span class=\"mono nobr\">{}</span>", &c1[..12])), "{s}");

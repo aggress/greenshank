@@ -112,7 +112,7 @@ fn refused(replies: &[Reply], why: &str) {
 }
 
 fn build_req(project: &str, commit: &str) -> Request {
-    Request::Build { id: 7, project: project.into(), commit: commit.into(), release: "v1".into(), test_minutes: 30, test_jobs: 4, test_tz: "UTC".into() }
+    Request::Build { id: 7, project: project.into(), commit: commit.into(), release: "v1".into(), test_minutes: 30, test_jobs: 4, test_tz: "UTC".into(), bases: None }
 }
 
 #[test]
@@ -133,6 +133,10 @@ fn a_ping_answers_and_says_whether_a_build_runs() {
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
     assert!(matches!(&ask(&w, &Request::Ping {})[..], [Reply::Pong { building: true, .. }]));
     refused(&ask(&w, &build_req("hello", C1)), "the build host is already building");
+    // A server that sends a stored setting above the cap (12) is taken, and run at 8:
+    // it gets past the settings check to the lock.
+    let r = Request::Build { id: 7, project: "hello".into(), commit: C1.into(), release: "v1".into(), test_minutes: 30, test_jobs: 12, test_tz: "UTC".into(), bases: None };
+    refused(&ask(&w, &r), "the build host is already building");
 }
 
 #[test]
@@ -173,7 +177,7 @@ fn only_listed_projects_and_plain_facts_are_taken() {
     refused(&ask(&w, &build_req("hello", "HEAD")), "not a build");
     refused(&ask(&w, &build_req("hello", &C1.to_uppercase())), "not a build");
     for (m, j, tz, rel) in [(0, 4, "UTC", "v1"), (181, 4, "UTC", "v1"), (30, 0, "UTC", "v1"), (30, 65, "UTC", "v1"), (30, 4, "../x", "v1"), (30, 4, "UTC", "../v1")] {
-        let r = Request::Build { id: 7, project: "hello".into(), commit: C1.into(), release: rel.into(), test_minutes: m, test_jobs: j, test_tz: tz.into() };
+        let r = Request::Build { id: 7, project: "hello".into(), commit: C1.into(), release: rel.into(), test_minutes: m, test_jobs: j, test_tz: tz.into(), bases: None };
         refused(&ask(&w, &r), "not a build");
     }
     assert!(!w.runner.started.load(Ordering::SeqCst), "nothing refused reached the runner");
@@ -237,9 +241,9 @@ fn built(artifact: &str) -> Built {
 
 fn client_build(bytes: Vec<u8>) -> (tempfile::TempDir, anyhow::Result<Built>, Vec<String>) {
     let d = tempfile::tempdir().unwrap();
-    let ssh = Ssh { connect: Box::new(Canned(bytes)), artifacts: d.path().to_path_buf() };
+    let ssh = Ssh { connect: Box::new(Canned(bytes)), artifacts: d.path().to_path_buf(), line_key: None };
     let mut said = vec![];
-    let r = ssh.build(7, "hello", "ignored", C1, "v1", &Default::default(), &mut |l| said.push(l.to_string()));
+    let r = ssh.build(7, "hello", "ignored", C1, "v1", &Default::default(), None, &mut |l| said.push(l.to_string()));
     (d, r, said)
 }
 
@@ -309,7 +313,7 @@ fn the_client_reaches_the_build_host() {
     let d = tempfile::tempdir().unwrap();
     let w = world(&me());
     let building = w.building.clone();
-    let ssh = Ssh { connect: Box::new(Pair(w)), artifacts: d.path().to_path_buf() };
+    let ssh = Ssh { connect: Box::new(Pair(w)), artifacts: d.path().to_path_buf(), line_key: None };
     assert!(!ssh.ping().unwrap().1);
     assert_eq!(ssh.tags("hello", "ignored", "v*").unwrap(), vec![("v1".to_string(), C1.to_string())]);
     assert_eq!(ssh.ls_remote("hello", "ignored").unwrap().unwrap(), Some(C1.to_string()));
@@ -370,4 +374,15 @@ fn a_quiet_step_says_it_is_still_running_until_stopped() {
     // Stopped: nothing more.
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(said.lock().unwrap().len(), n);
+}
+
+#[test]
+fn a_build_asking_for_a_line_with_envs_a_line_cant_hold_is_refused() {
+    let w = world(&me());
+    let b = |env: &str, last: Option<String>| gshank_server::line::Base { env: env.into(), last, last_build: None };
+    for bases in [vec![b("Live", None)], vec![b("b", None), b("a", None)], vec![b("live", Some("A".repeat(40)))]] {
+        let r =
+            Request::Build { id: 7, project: "hello".into(), commit: C1.into(), release: "v1".into(), test_minutes: 30, test_jobs: 4, test_tz: "UTC".into(), bases: Some(bases) };
+        refused(&ask(&w, &r), "or envs");
+    }
 }

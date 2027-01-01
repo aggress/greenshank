@@ -32,6 +32,8 @@ libc = "0.2"
 # cmake). build.rs hands ureq ring's provider.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# Root's build line (crate::line): ed25519 from ring, which rustls already brings.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 # gshank-server demo: its store lives in a temp folder, removed on exit.
 tempfile.workspace = true
 

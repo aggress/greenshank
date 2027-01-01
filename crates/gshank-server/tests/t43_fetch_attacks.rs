@@ -211,6 +211,7 @@ fn a_fetch_job_refuses_an_unlisted_host_before_any_connection() {
         toolchain: p("toolchain"),
         artifacts: p("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: Default::default(),

@@ -37,6 +37,8 @@ pub struct AppState {
     pub(crate) roles: Arc<BTreeMap<String, User>>,
     /// `[root_steps]`: account → project → hosts it may ask for root steps on.
     pub(crate) root_grants: Arc<BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+    /// `[build_reads]`: the one account that may save these projects' release builds.
+    pub(crate) build_reads: Arc<Option<crate::config::BuildReads>>,
     pub(crate) artifacts: Arc<std::path::PathBuf>,
     pub(crate) workers: Workers,
     pub(crate) transport: Arc<dyn Transport>,
@@ -79,6 +81,9 @@ pub struct Caller {
     pub projects: Option<BTreeSet<String>>,
     /// Its `[root_steps]` grant: project → hosts (only an account limited to projects has one).
     pub root_steps: BTreeMap<String, Vec<String>>,
+    /// The projects whose release builds it may save by `[build_reads]`: empty for all
+    /// but that section's one reader.
+    pub build_reads: BTreeSet<String>,
 }
 
 impl Caller {
@@ -94,7 +99,7 @@ impl Caller {
     }
 
     /// Whether this caller may see and act on `project`'s builds, envs and deploys.
-    fn may(&self, project: &str) -> bool {
+    pub(crate) fn may(&self, project: &str) -> bool {
         self.projects.as_ref().is_none_or(|p| p.contains(project))
     }
 
@@ -110,7 +115,7 @@ impl Caller {
 /// and reading back projects, envs, builds and deploys. Each of those handlers checks the
 /// project (and lists show only the caller's); every other call is refused here, so a new
 /// route is closed to such a user until it is added on purpose.
-fn scoped_route_ok(method: &Method, path: &str) -> bool {
+pub(crate) fn scoped_route_ok(method: &Method, path: &str) -> bool {
     let seg: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
     let (get, post) = (method == Method::GET, method == Method::POST);
     match seg.as_slice() {
@@ -127,6 +132,9 @@ fn scoped_route_ok(method: &Method, path: &str) -> bool {
         // handlers check).
         ["v1", "root-steps"] => get || post,
         ["v1", "root-steps", _] => get,
+        ["v1", "root-steps", _, "withdraw"] => post,
+        #[cfg(gshank_reader)]
+        _ if crate::reader::scoped_route_ok(method, path) => true,
         _ => false,
     }
 }
@@ -171,7 +179,7 @@ fn body_limit(role: Option<Role>, method: &Method, path: &str) -> usize {
 struct AuditNote(String);
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/v1/whoami", get(whoami))
         .route("/v1/health", get(health))
         .route("/v1/projects", get(list_projects).post(add_project))
@@ -192,6 +200,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/root-steps/{id}", get(one_root_step))
         .route("/v1/root-steps/{id}/lift-hold", axum::routing::post(lift_root_step_hold))
         .route("/v1/root-steps/{id}/done", axum::routing::post(close_root_step))
+        .route("/v1/root-steps/{id}/withdraw", axum::routing::post(withdraw_root_step))
         .route("/v1/passkey-code", axum::routing::post(passkey_code))
         .route("/v1/push-checks", get(list_push_checks).post(add_push_check))
         .route("/v1/projects/{name}/release-tags", axum::routing::post(set_release_tags))
@@ -203,9 +212,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/mesh/entries", get(crate::mesh_api::entries))
         .route("/v1/mesh/requests", axum::routing::post(crate::mesh_api::create))
         .route("/v1/mesh/requests/{id}", get(crate::mesh_api::one))
-        .route("/v1/mesh/requests/{id}/cancel", axum::routing::post(crate::mesh_api::cancel))
-        .layer(middleware::from_fn_with_state(state.clone(), identify_and_audit))
-        .with_state(state)
+        .route("/v1/mesh/requests/{id}/cancel", axum::routing::post(crate::mesh_api::cancel));
+    #[cfg(gshank_reader)]
+    let r = crate::reader::routes(r);
+    r.layer(middleware::from_fn_with_state(state.clone(), identify_and_audit)).with_state(state)
 }
 
 /// The fields of a request body worth keeping in the audit log.
@@ -286,7 +296,8 @@ async fn identify_and_audit(State(s): State<AppState>, ConnectInfo(peer): Connec
                     }
                     Some(u) => {
                         let root_steps = s.root_grants.get(&actor).cloned().unwrap_or_default();
-                        req.extensions_mut().insert(Caller { name: actor.clone(), role: u.role, projects: u.projects.clone(), root_steps });
+                        let build_reads = s.build_reads.as_ref().as_ref().filter(|b| b.reader == actor).map(|b| b.projects.iter().cloned().collect()).unwrap_or_default();
+                        req.extensions_mut().insert(Caller { name: actor.clone(), role: u.role, projects: u.projects.clone(), root_steps, build_reads });
                         next.run(req).await
                     }
                     None => err(StatusCode::FORBIDDEN, format!("{actor} is not a Greenshank user (see server.toml)")),
@@ -297,11 +308,20 @@ async fn identify_and_audit(State(s): State<AppState>, ConnectInfo(peer): Connec
         let status = resp.status().as_u16();
         let made = resp.extensions().get::<AuditNote>().map(|n| n.0.clone());
         let detail = [query, body_note, made.unwrap_or_default()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" | ");
+        let must = resp.extensions().get::<MustAudit>().is_some();
+        let said = format!("{actor} {action} | {detail}");
         let logged = s.blocking(move |c| db::audit(c, now_ms(), &actor, "cli", &action, &detail, status)).await;
         if let Err(e) = logged {
             // The action has happened (or been refused); saying otherwise would invite a
-            // retry. The failure goes to the journal instead.
-            eprintln!("gshank-server: AUDIT WRITE FAILED for a {status} response: {e:#}");
+            // retry. The failure goes to the journal instead, with what it was.
+            let said: String = said.chars().filter(|c| !c.is_control()).take(600).collect();
+            let sent = if must { format!("{status} response, refused as 503: nothing sent") } else { format!("{status} response") };
+            eprintln!("gshank-server: AUDIT WRITE FAILED for a {sent} ({said}): {e:#}");
+            // A granted read hasn't happened yet (its body is still to be sent): without its
+            // audit row, it doesn't happen at all.
+            if must {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "this read could not be audited; nothing was sent");
+            }
         }
         resp
     });
@@ -534,6 +554,10 @@ async fn set_project_repo(State(s): State<AppState>, Extension(c): Extension<Cal
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<u32>,
+    /// Root steps only: one host's.
+    host: Option<String>,
+    /// Root steps only: those still open (waiting for the approver, being sent, or waiting on the host).
+    open: Option<bool>,
 }
 
 async fn audit_log(State(s): State<AppState>, Extension(c): Extension<Caller>, Query(q): Query<ListQuery>) -> Response {
@@ -774,6 +798,56 @@ async fn env_status(State(s): State<AppState>, Extension(caller): Extension<Call
     Json(json!({ "host": host, "env": name, "last_seq": detail["last_seq"], "status": status })).into_response()
 }
 
+/// The refusals a root step request meets in this server's own records: no such project, no env
+/// on the host, or a deployment it must wait for. `Err` (anyhow) for the first two, as
+/// before (400); `Ok(Err(why))` for the rest (409). Checked before the host is asked anything,
+/// and again in the transaction that records the step.
+fn root_step_db_refusal(c: &Connection, project: &str, host: &str, after: Option<i64>) -> Result<std::result::Result<(), String>> {
+    if db::project(c, project)?.is_none() {
+        anyhow::bail!("no project {project:?}");
+    }
+    if !db::envs(c)?.iter().any(|e| e.host == host) {
+        anyhow::bail!("no env is on host {host:?}, so Greenshank can't reach it");
+    }
+    // A step for a project on a host while one of its deployments there hasn't finished
+    // must say it waits for it; otherwise it could run before the release it needs is live.
+    if let Some(n) = after {
+        match db::deployment_place(c, n)? {
+            // Not saying whose it is: an account limited to projects doesn't see others' deployments.
+            Some((p, h)) if p == project && h == host => {}
+            _ => return Ok(Err(format!("no deployment {n} of {project} on {host}"))),
+        }
+        if let db::AfterDeployment::Ended(_, o) = db::after_deployment(c, Some(n))? {
+            return Ok(Err(format!("deployment {n} ended {o}, so a step waiting for it could never be approved")));
+        }
+    }
+    let open = db::unfinished_deployments(c, project, host)?;
+    if let Some(&last) = open.last()
+        && after.is_none_or(|n| n < last)
+    {
+        return Ok(Err(format!("deployment {last} of {project} to {host} hasn't finished; a root step there must wait for it: ask again with --after-deployment {last}")));
+    }
+    Ok(Ok(()))
+}
+
+/// Why `host` won't take a root step from `project`, by the `root_projects` its status lists.
+/// No list (an older receiver, or a root that takes any project): none.
+fn host_project_refusal(status: &Value, host: &str, project: &str) -> Option<String> {
+    // A receiver that says it has no [root] section takes no root steps at all;
+    // one that doesn't say (older) is asked as before.
+    if status["detail"]["takes_root"] == Value::Bool(false) {
+        return Some(format!("{host} takes no root steps (its envs.toml has no [root] section); ask that host's root to add one, or use a host that takes them"));
+    }
+    let list = status["detail"]["root_projects"].as_array()?;
+    let names: Vec<&str> = list.iter().filter_map(Value::as_str).filter(|n| is_name(n, false)).collect();
+    (!names.contains(&project)).then(|| {
+        format!(
+            "{host} takes root steps only from {} ([root] projects in its envs.toml), not {project}; ask that host's root to add it, or use a project it takes",
+            names.join(", ")
+        )
+    })
+}
+
 pub(crate) fn release_name_ok(r: &str) -> bool {
     release_ok(r)
 }
@@ -872,9 +946,27 @@ async fn build_artifact(State(s): State<AppState>, Extension(caller): Extension<
         Ok(_) => return err(StatusCode::NOT_FOUND, format!("no build {id}")),
         Err(e) => return internal(e),
     };
+    // Its own projects' builds, or another's by a `[build_reads]` grant, which is said in
+    // the audit record. A caller that sees the build but holds no grant is told why; one that
+    // can't see it gets the same answer as for an id that doesn't exist.
+    let own = caller.may_fetch(&build.project);
+    // Only a build the project itself released: by its tag, by an owner, or by an account limited
+    // to that project. Never one the reader (or any other unscoped agent) asked for itself, which
+    // would turn a read of releases into a read of any commit.
+    let released = build.requested_by == "tag-poller"
+        || s.roles.get(&build.requested_by).is_some_and(|u| u.role == Role::Owner || u.projects.as_ref().is_some_and(|ps| ps.contains(&build.project)));
+    let listed = caller.build_reads.contains(&build.project);
+    let granted = !own && released && listed;
+    // A listed project's build that isn't a release is "no such build" to the reader, as a failed
+    // or unfinished one is; the 403 (asking for leave) is only for a project not listed.
+    if !own && !granted && !listed && caller.may(&build.project) {
+        return err(
+            StatusCode::FORBIDDEN,
+            format!("{} may not save {}'s builds: that needs {}'s leave, as [build_reads] in server.toml", caller.name, build.project, build.project),
+        );
+    }
     let artifact = match build.artifact {
-        Some(a) if caller.may_fetch(&build.project) && build.state == "finished" && build.ok == Some(true) => a,
-        // The same answer as for an id that doesn't exist: nothing tells another project's apart.
+        Some(a) if (own || granted) && build.state == "finished" && build.ok == Some(true) => a,
         _ => return err(StatusCode::NOT_FOUND, format!("no build {id}")),
     };
     let slot = match s.downloads.take(&caller.name) {
@@ -895,9 +987,18 @@ async fn build_artifact(State(s): State<AppState>, Extension(caller): Extension<
     let mut r = Response::new(Body::new(crate::download::FileBody::new(file, size, slot)));
     r.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/octet-stream"));
     r.headers_mut().insert(axum::http::header::CONTENT_LENGTH, axum::http::HeaderValue::from(size));
-    r.extensions_mut().insert(AuditNote(format!("artifact offered: {size} bytes, {artifact}")));
+    let by = if granted { format!(" (by [build_reads]: {}'s build {id}, {})", build.project, build.release) } else { String::new() };
+    r.extensions_mut().insert(AuditNote(format!("artifact offered: {size} bytes, {artifact}{by}")));
+    if granted {
+        r.extensions_mut().insert(MustAudit);
+    }
     r
 }
+
+/// A response that must not go out unless its audit row was written: a read by a
+/// `[build_reads]` grant.
+#[derive(Clone, Copy)]
+struct MustAudit;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -908,6 +1009,9 @@ struct NewDeployment {
     build: i64,
     #[serde(default)]
     hotfix: bool,
+    /// What the release does, in one sentence: at most 120 characters, one line.
+    #[serde(default)]
+    why: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1037,6 +1141,10 @@ async fn request_deployment(State(s): State<AppState>, Extension(c): Extension<C
     if let Some(msg) = quiet_refusal(&s, &c, &d.env).await {
         return err(StatusCode::CONFLICT, msg);
     }
+    let why = match plain_why(d.why.as_deref()) {
+        Ok(w) => w,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let by = c.name.clone();
     let caller = c.clone();
     let artifacts = s.artifacts.clone();
@@ -1066,7 +1174,12 @@ async fn request_deployment(State(s): State<AppState>, Extension(c): Extension<C
                 return Ok(Err(g.refusal()));
             }
             let state = if env.gated { "waiting_approval" } else { "queued" };
-            let id = db::new_deployment(c, &env.name, &b, d.hotfix, state, &by, now_ms())?;
+            let tx = c.unchecked_transaction()?;
+            let id = db::new_deployment(&tx, &env.name, &b, d.hotfix, state, &by, now_ms())?;
+            if let Some(w) = &why {
+                db::set_deployment_why(&tx, id, w)?;
+            }
+            tx.commit()?;
             Ok(Ok((id, env.gated)))
         })
         .await;
@@ -1117,6 +1230,50 @@ struct NewRootStep {
     script: String,
     #[serde(default)]
     args: Vec<String>,
+    /// The deployment it must wait for: not approvable until that one has deployed.
+    #[serde(default)]
+    after_deployment: Option<i64>,
+    /// Why, in words, for every notice of the step: at most 120 characters, one line.
+    #[serde(default)]
+    why: Option<String>,
+}
+
+/// Characters a reason may not hold: controls, line and paragraph separators, direction
+/// controls, zero-width and tag characters, which could reorder or hide words on the page, or carry
+/// text a reader can't see to the next agent that reads it.
+fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+/// The longest reason a root step or a deployment may give.
+const WHY_MAX: usize = 120;
+
+/// A request's `why`, trimmed (none when empty), or why it is refused: more than [`WHY_MAX`]
+/// characters, or one that could hide or reorder words on the page.
+fn plain_why(why: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let why = why.map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+    if why.as_ref().is_some_and(|w| w.chars().count() > WHY_MAX || w.chars().any(hidden_char)) {
+        return Err(format!("--why must be one line of at most {WHY_MAX} characters"));
+    }
+    Ok(why)
+}
+
+/// [`step_words`] for a caller who may see the step's project; for anyone else only that it is
+/// another project's: an account limited to projects doesn't see others' steps.
+fn words_for(caller: &Caller, r: &db::RootStep) -> String {
+    if caller.may(&r.project) { step_words(r) } else { "another project's step".to_string() }
+}
+
+/// A root step in words for a notice: "web's scripts/migrate.sh: <why>".
+pub fn step_words(r: &db::RootStep) -> String {
+    match r.why.as_deref().filter(|w| !w.is_empty()) {
+        Some(w) => format!("{}'s {}: {w}", r.project, r.script),
+        None => format!("{}'s {}", r.project, r.script),
+    }
 }
 
 /// How long a root step's approval lasts: the statement's window, from when it is asked for.
@@ -1150,6 +1307,10 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
     if let Some(why) = c.root_step_refusal(&r.project, &r.host) {
         return err(StatusCode::FORBIDDEN, why);
     }
+    let why = match plain_why(r.why.as_deref()) {
+        Ok(w) => w,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     // An account limited to projects waits an hour after the approver rejects one of its steps on
     // that host, unless an owner lifts it; unscoped accounts aren't held back.
     if c.projects.is_some() {
@@ -1169,16 +1330,40 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
             Err(e) => return internal(e),
         }
     }
+    // This server's own refusals first: they cost no call to the host, which can take seconds to
+    // answer or not answer at all.
+    {
+        let (p, h, a) = (r.project.clone(), r.host.clone(), r.after_deployment);
+        match s.blocking(move |conn| root_step_db_refusal(conn, &p, &h, a)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => return err(StatusCode::CONFLICT, why),
+            Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        }
+    }
+    // The host takes root steps only from the projects its root lists: a step from another would
+    // be refused there only after it was approved (step 106, 31 Dec). A host that doesn't say
+    // (an older receiver, or no answer now) is asked as before. One status call serves
+    // this and the check below.
+    let reply = {
+        let (t, h) = (s.transport.clone(), r.host.clone());
+        tokio::task::spawn_blocking(move || t.call(&h, "status", &mut std::io::empty())).await
+    };
+    if let Ok(Ok(v)) = &reply
+        && let Some(why) = host_project_refusal(v, &r.host, &r.project)
+    {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, why);
+    }
     // A step sent to the host and not yet shown there (or sent with its answer lost): one waits
     // per host, so the host's own word decides (a newer one would replace it). No answer, or an
     // older receiver: refused until the step's window closes or the approver marks it done.
     let host = r.host.clone();
+    let who = c.clone();
     let on_host = match s
         .blocking(move |conn| {
             Ok(db::root_steps(conn, None, LIST_MAX)?
                 .into_iter()
                 .filter(|x| x.host == host && x.may_wait_on_host(now_ms()))
-                .map(|x| (x.id, x.outcome.as_deref() == Some("root_step_waiting")))
+                .map(|x| (x.id, x.outcome.as_deref() == Some("root_step_waiting"), words_for(&who, &x)))
                 .next())
         })
         .await
@@ -1186,22 +1371,36 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
         Ok(x) => x,
         Err(e) => return internal(e),
     };
-    if let Some((id, markable)) = on_host {
-        let (t, h) = (s.transport.clone(), r.host.clone());
-        let reply = tokio::task::spawn_blocking(move || t.call(&h, "status", &mut std::io::empty())).await;
+    if let Some((id, markable, words)) = on_host {
         let still = match reply {
             Ok(Ok(v)) => match v.get("detail").and_then(|d| d.get("root_step")) {
                 Some(Value::Null) => None,
                 Some(w) if w["expired"] == Value::Bool(true) => None,
-                Some(w) => Some(format!("root step {} waits on {} for gshank-apply-root run; it must be run or declined there first", w["step"], r.host)),
+                Some(w) if w["step"].as_i64() == Some(id) => {
+                    Some(format!("root step {id} ({words}) waits on {} for gshank-apply-root run; it must be run or declined there first", r.host))
+                }
+                Some(w) => {
+                    // Another step than the one this server thought waited: name its project too.
+                    let n = w["step"].as_i64();
+                    let (who, host) = (c.clone(), r.host.clone());
+                    let words = match n {
+                        Some(n) => {
+                            s.blocking(move |conn| Ok(db::root_steps(conn, Some(n), 1)?.into_iter().find(|x| x.host == host).map(|x| words_for(&who, &x)))).await.ok().flatten()
+                        }
+                        None => None,
+                    };
+                    let step = n.map_or_else(|| w["step"].to_string(), |n| n.to_string());
+                    let words = words.map(|w| format!(" ({w})")).unwrap_or_default();
+                    Some(format!("root step {step}{words} waits on {} for gshank-apply-root run; it must be run or declined there first", r.host))
+                }
                 None => Some(format!(
-                    "root step {id} was sent to {} and {} can't say whether it still waits (an older receiver); wait for its window to close{}",
+                    "root step {id} ({words}) was sent to {} and {} can't say whether it still waits (an older receiver); wait for its window to close{}",
                     r.host,
                     r.host,
                     if markable { ", or mark it done" } else { "" }
                 )),
             },
-            Ok(Err(e)) => Some(format!("root step {id} was sent to {} and {} did not answer whether it still waits: {e:#}", r.host, r.host)),
+            Ok(Err(e)) => Some(format!("root step {id} ({words}) was sent to {} and {} did not answer whether it still waits: {e:#}", r.host, r.host)),
             Err(e) => return internal(anyhow::anyhow!("the status call task failed: {e}")),
         };
         if let Some(why) = still {
@@ -1212,19 +1411,21 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
         Ok(n) => n,
         Err(e) => return internal(e),
     };
+    let after = r.after_deployment;
+    let asker = c.clone();
+    // What will run, word for word as stored, so a missing or wrong argument shows when it is asked
+    // for, not on the host (step 100, 31 Dec: registered without three of its four arguments).
+    let runs = format!("it will run as root on {}: bash {}{} (at {})", r.host, r.script, r.args.iter().map(|a| format!(" {a}")).collect::<String>(), r.commit);
     let made = s
         .blocking(move |c| -> Result<std::result::Result<(i64, String), String>> {
-            if db::project(c, &r.project)?.is_none() {
-                anyhow::bail!("no project {:?}", r.project);
-            }
-            if !db::envs(c)?.iter().any(|e| e.host == r.host) {
-                anyhow::bail!("no env is on host {:?}, so Greenshank can't reach it", r.host);
+            if let Err(why) = root_step_db_refusal(c, &r.project, &r.host, r.after_deployment)? {
+                return Ok(Err(why));
             }
             let now = now_ms();
             db::expire_root_steps(c, now, root_step_expiry_ms())?;
             let not_before = now / 1000 - ROOT_STEP_EARLY_S;
             let args = r.args.join(" ");
-            let made = db::new_root_step(c, &r.project, &r.host, &r.commit, &r.script, &args, &by, now, |id| {
+            let made = db::new_root_step_after(c, &r.project, &r.host, &r.commit, &r.script, &args, &by, now, r.after_deployment, why.as_deref(), |id| {
                 gshank_statement::RootStep {
                     step: id as u64,
                     project: r.project.clone(),
@@ -1238,7 +1439,14 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
                 }
                 .to_text()
             })?;
-            Ok(made.ok_or_else(|| format!("a root step for {} already waits for approval or is being sent; it must be approved, rejected or expire first", r.host)))
+            match made {
+                Some(x) => Ok(Ok(x)),
+                None => {
+                    let other = db::root_steps(c, None, LIST_MAX)?.into_iter().find(|x| x.host == r.host && matches!(x.state.as_str(), "waiting_approval" | "sending"));
+                    let words = other.map(|x| format!(" (step {}, {})", x.id, words_for(&asker, &x))).unwrap_or_default();
+                    Ok(Err(format!("a root step for {} already waits for approval or is being sent{words}; it must be approved, rejected, withdrawn or expire first", r.host)))
+                }
+            }
         })
         .await;
     let (id, _) = match made {
@@ -1248,9 +1456,13 @@ async fn request_root_step(State(s): State<AppState>, Extension(c): Extension<Ca
     };
     // No short code: the asker doesn't carry it; the approver reads it on their phone and types it on the host.
     let msg = match s.web.as_ref() {
-        Some(w) => format!("root step {id} waits for {}'s approval: {}/r/{id}", w.approver, w.origin),
+        Some(w) => match after {
+            Some(n) => format!("root step {id} waits for deployment {n} to deploy, then for {}'s approval: {}/r/{id}", w.approver, w.origin),
+            None => format!("root step {id} waits for {}'s approval: {}/r/{id}", w.approver, w.origin),
+        },
         None => format!("root step {id} waits for approval, but this server has no [web] section, so there is no approval page"),
     };
+    let msg = format!("{msg}\n{runs}");
     noted((StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "waiting_approval", "message": msg }))).into_response(), format!("root step {id}"))
 }
 
@@ -1290,9 +1502,13 @@ pub(crate) fn send_root_step(app: &AppState, id: i64) {
 /// The recent root steps; an account limited to projects sees only its projects' ones.
 async fn list_root_steps(State(s): State<AppState>, Extension(caller): Extension<Caller>, Query(q): Query<ListQuery>) -> Response {
     let limit = q.limit.unwrap_or(20).min(LIST_MAX);
-    let fetch = if caller.projects.is_some() { LIST_MAX } else { limit };
+    let open = q.open.unwrap_or(false);
+    let fetch = if caller.projects.is_some() || q.host.is_some() || open { LIST_MAX } else { limit };
+    let keep = move |r: &db::RootStep| {
+        caller.may(&r.project) && q.host.as_deref().is_none_or(|h| r.host == h) && (!open || matches!(r.status.as_str(), "waiting_approval" | "sending" | "waiting_on_host"))
+    };
     match s.blocking(move |c| db::root_steps(c, None, fetch)).await {
-        Ok(d) => Json(d.into_iter().filter(|r| caller.may(&r.project)).take(limit as usize).collect::<Vec<_>>()).into_response(),
+        Ok(d) => Json(d.into_iter().filter(|r| keep(r)).take(limit as usize).collect::<Vec<_>>()).into_response(),
         Err(e) => internal(e),
     }
 }
@@ -1302,6 +1518,34 @@ async fn one_root_step(State(s): State<AppState>, Extension(caller): Extension<C
     match s.blocking(move |c| db::root_steps(c, Some(id), 1)).await {
         Ok(mut d) if !d.is_empty() && caller.may(&d[0].project) => Json(d.remove(0)).into_response(),
         Ok(_) => err(StatusCode::NOT_FOUND, format!("no root step {id}")),
+        Err(e) => internal(e),
+    }
+}
+
+/// The account that asked for root step `id` takes it back while it waits for approval.
+/// Withdrawing only stops a step, so no passkey; nobody else may.
+async fn withdraw_root_step(State(s): State<AppState>, Extension(caller): Extension<Caller>, UrlPath(id): UrlPath<i64>) -> Response {
+    let (by, who) = (caller.name.clone(), caller.name.clone());
+    let done = s
+        .blocking(move |c| {
+            let Some(r) = db::root_steps(c, Some(id), 1)?.into_iter().next().filter(|r| caller.may(&r.project)) else {
+                return Ok(Err((StatusCode::NOT_FOUND, format!("no root step {id}"))));
+            };
+            if db::withdraw_root_step(c, id, &by, now_ms())? {
+                return Ok(Ok(()));
+            }
+            Ok(Err(if r.state != "waiting_approval" {
+                (StatusCode::CONFLICT, format!("root step {id} no longer waits for approval, so there is nothing to withdraw"))
+            } else {
+                (StatusCode::FORBIDDEN, format!("only {}, who asked for root step {id}, can withdraw it (the approver can reject it)", r.requested_by))
+            }))
+        })
+        .await;
+    match done {
+        Ok(Ok(())) => {
+            noted(Json(json!({ "id": id, "outcome": "withdrawn", "message": format!("root step {id} withdrawn") })).into_response(), format!("root step {id} withdrawn by {who}"))
+        }
+        Ok(Err((code, why))) => err(code, why),
         Err(e) => internal(e),
     }
 }
@@ -1535,6 +1779,15 @@ pub async fn serve_with(config: &Config, users: HashMap<u32, String>, transport:
     if abandoned > 0 {
         eprintln!("gshank-server: {abandoned} deployment(s) were still being watched before the restart; marked unknown");
     }
+    // A grant naming a project this server doesn't know reads nothing; say so at start,
+    // so a typo doesn't look like a grant.
+    if let Some(b) = &config.build_reads {
+        for p in &b.projects {
+            if db::project(&conn, p)?.is_none() {
+                eprintln!("gshank-server: [build_reads] names {p:?}, which isn't a project here; {} can read nothing of it", b.reader);
+            }
+        }
+    }
     let db = Arc::new(Mutex::new(conn));
     let artifacts = Arc::new(config.artifacts.clone());
     let dirs = config.build.as_ref().map(|b| Arc::new(crate::buildhost::dirs(b, &config.artifacts)));
@@ -1542,7 +1795,7 @@ pub async fn serve_with(config: &Config, users: HashMap<u32, String>, transport:
         (Some(d), _) => Some(Arc::new(crate::buildhost::Local { runner: runner.clone(), dirs: d.clone() })),
         (None, Some(h)) => {
             crate::buildhost::remove_stale_parts(&config.artifacts);
-            Some(Arc::new(crate::buildhost::Ssh { connect: Box::new(crate::buildhost::SshConnect(h.clone())), artifacts: config.artifacts.clone() }))
+            Some(Arc::new(crate::buildhost::Ssh { connect: Box::new(crate::buildhost::SshConnect(h.clone())), artifacts: config.artifacts.clone(), line_key: h.line_key()? }))
         }
         (None, None) => None,
     };
@@ -1612,6 +1865,7 @@ pub async fn serve_with(config: &Config, users: HashMap<u32, String>, transport:
         users: Arc::new(users),
         roles: Arc::new(config.users.clone()),
         root_grants: Arc::new(config.root_steps.clone()),
+        build_reads: Arc::new(config.build_reads.clone()),
         artifacts,
         workers,
         transport,
@@ -1696,8 +1950,9 @@ pub(crate) fn approval_message(id: i64, web: Option<&WebConfig>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtLeastRef, approval_message, bind, p1_owner, present_or_absent, quiet_words, release_name_ok};
+    use super::{AtLeastRef, approval_message, bind, host_project_refusal, p1_owner, present_or_absent, quiet_words, release_name_ok};
     use crate::config::{Config, WebConfig};
+    use serde_json::json;
 
     fn web() -> WebConfig {
         WebConfig {
@@ -1707,6 +1962,8 @@ mod tests {
             approver: "alice".into(),
             house_apps: None,
             theme_dir: None,
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec![],
         }
     }
@@ -1753,6 +2010,22 @@ mod tests {
     fn the_gated_reply_points_at_the_approval_page() {
         assert_eq!(approval_message(7, Some(&web())), "deployment 7 waits for alice's approval: https://greenshank.example.com/d/7");
         assert_eq!(approval_message(7, None), "deployment 7 waits for approval, but this server has no [web] section, so there is no approval page");
+    }
+
+    #[test]
+    fn a_host_that_lists_its_root_projects_refuses_others_at_registration() {
+        let st = json!({"detail": {"root_projects": ["auth", "greenshank"]}});
+        assert_eq!(host_project_refusal(&st, "hub1", "greenshank"), None);
+        let why = host_project_refusal(&st, "hub1", "docs").unwrap();
+        assert!(why.contains("only from auth, greenshank") && why.contains("not docs"), "{why}");
+        assert_eq!(host_project_refusal(&json!({"detail": {}}), "old", "docs"), None, "an older receiver: asked as before");
+        assert_eq!(host_project_refusal(&json!({"detail": {"root_projects": null}}), "any", "docs"), None, "a root that takes any project");
+        let none = json!({"detail": {"root_projects": null, "takes_root": false}});
+        assert!(host_project_refusal(&none, "web1", "docs").unwrap().contains("takes no root steps"), "no [root]: refused at registration");
+        assert_eq!(host_project_refusal(&json!({"detail": {"root_projects": null, "takes_root": true}}), "any", "docs"), None);
+        let odd = json!({"detail": {"root_projects": ["auth", "bad name\n", 3]}});
+        assert!(!host_project_refusal(&odd, "h", "docs").unwrap().contains("only from auth,"));
+        assert!(host_project_refusal(&odd, "h", "docs").unwrap().contains("only from auth ("), "odd entries dropped from the message");
     }
 
     #[test]

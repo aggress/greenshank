@@ -114,6 +114,7 @@ esac
         run_dir: root.join("run"),
         root_requests: false,
         sealing: root.join("sealing"),
+        root_steps_done: root.join("root-steps/done.json"),
         seal_here: Some(gshank_receive::serve::SealHere {
             owner: gshank_receive::seal::Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
             sealed: root.join("sealed"),
@@ -280,6 +281,8 @@ fn bad_input_changes_nothing() {
     assert_eq!(d["last_seq"], 1);
     assert_eq!(d["envs"]["build1-wiki"]["current_hash"], hash(&a));
     assert_eq!(d["envs"]["build1-wiki"]["idle"], true);
+    // No [root] section here: the server refuses root steps for this host when asked.
+    assert_eq!(d["takes_root"], false);
 }
 
 fn local(r: &Rig, command: &str) -> Report {

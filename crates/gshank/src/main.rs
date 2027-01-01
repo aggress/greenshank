@@ -16,6 +16,11 @@ mod own_config;
 mod prepush;
 mod prepush_run;
 mod pushcache;
+// Skipped by rustfmt: the public tree has no ops/ file for it to find.
+#[cfg(gshank_reader)]
+#[rustfmt::skip]
+#[path = "../ops/reader.rs"]
+mod reader;
 mod render;
 mod runner;
 mod sandbox;
@@ -82,7 +87,7 @@ enum ProjectCmd {
         /// The tests' time limit, in minutes (1-180; default 30).
         #[arg(long)]
         minutes: Option<u32>,
-        /// The number of jobs the tests run with (1-64; default 4).
+        /// The number of jobs the tests run with (1-64; default 4; at most 8 are used).
         #[arg(long)]
         jobs: Option<u32>,
         /// The tests' timezone, e.g. Europe/London (default UTC).
@@ -231,6 +236,13 @@ enum Cmd {
         cancel: bool,
         #[arg(long, default_value_t = DEFAULT_WAIT_S)]
         timeout: u64,
+        /// With no id: how many recent builds (the server gives at most 500).
+        #[arg(long, default_value_t = 20, conflicts_with = "id")]
+        limit: u32,
+        /// With no id: the server's records as JSON, one array, instead of the table. A build's
+        /// `message` is its log: untrusted text, unfenced here (controls escaped).
+        #[arg(long, conflicts_with = "id")]
+        json: bool,
     },
     /// Ask the server to deploy a finished release build to an env. Ungated envs (on
     /// The build host) are sent at once; gated ones wait for the approver's passkey approval (exit 3).
@@ -245,13 +257,18 @@ enum Cmd {
         /// Give up waiting for the target's verdict after this many seconds (exit 5).
         #[arg(long, default_value_t = DEFAULT_WAIT_S)]
         timeout: u64,
+        /// What the release does, in one plain sentence (at most 120 characters): the approval
+        /// page shows it as the project's own words.
+        #[arg(long, value_name = "TEXT", value_parser = sentence)]
+        why: String,
     },
     /// Ask for a root step (docs/root-step.md): one script at one commit, run as root on a
     /// host after the approver approves it with their passkey and types its short code there (exit 3).
-    /// With only an id, show that step; with nothing, the recent ones.
+    /// With only an id, show that step; with nothing, the recent ones (--host: one host's; --open:
+    /// only those still waiting for the approver, being sent, or waiting on their host).
     RootStep {
         id: Option<i64>,
-        #[arg(long, requires_all = ["host", "commit", "script"], conflicts_with = "id")]
+        #[arg(long, requires_all = ["host", "commit", "script", "why"], conflicts_with = "id")]
         project: Option<String>,
         #[arg(long)]
         host: Option<String>,
@@ -264,6 +281,17 @@ enum Cmd {
         /// One argument (letters, digits and . _ : / = -); repeat for more.
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
+        /// The deployment it needs live first: the approver can't approve the step until that one has
+        /// deployed. Required while one of the project's deployments to the host hasn't finished.
+        #[arg(long, value_name = "N", requires = "project")]
+        after_deployment: Option<i64>,
+        /// What the script does, in one plain sentence (at most 120 characters): required to ask.
+        /// The approval page shows it as the project's own words, and every notice of the step.
+        #[arg(long, value_name = "TEXT", requires = "project", value_parser = sentence)]
+        why: Option<String>,
+        /// List only the steps still open.
+        #[arg(long, conflicts_with_all = ["id", "project"])]
+        open: bool,
         /// Owner only: lift the hour's hold rejected step <id> puts on the account that asked.
         #[arg(long, requires = "id", conflicts_with = "project")]
         lift_hold: bool,
@@ -271,6 +299,9 @@ enum Cmd {
         /// (for a host that can't report it).
         #[arg(long, value_name = "NOTE", requires = "id", conflicts_with_all = ["project", "lift_hold"])]
         done: Option<String>,
+        /// Take back step <id>, which you asked for, while it still waits for approval.
+        #[arg(long, requires = "id", conflicts_with_all = ["project", "lift_hold", "done"])]
+        withdraw: bool,
     },
     /// Show a deployment, or the recent ones.
     Deployment {
@@ -284,7 +315,16 @@ enum Cmd {
         /// Take back a deploy you asked for that still waits for the approver's passkey.
         #[arg(long, requires = "id", conflicts_with_all = ["poll", "cancel"])]
         withdraw: bool,
+        /// With no id: how many recent deployments (the server gives at most 500).
+        #[arg(long, default_value_t = 20, conflicts_with = "id")]
+        limit: u32,
+        /// With no id: the server's records as JSON, one array, instead of the table.
+        #[arg(long, conflicts_with = "id")]
+        json: bool,
     },
+    #[cfg(gshank_reader)]
+    #[command(flatten)]
+    Reader(reader::Cmd),
     /// Tell each project, through the program `$GSHANK_NOTIFY` names, when its deploys are
     /// approved, end deployed, or are refused or fail (one pass; a user timer runs it every minute).
     DeployEvents {
@@ -339,6 +379,24 @@ enum HookCmd {
     Flush,
 }
 
+/// A print to stdout that fails because its reader has gone (EPIPE) ends the program quietly with
+/// 141, as a shell's SIGPIPE would; any other panic is reported as before. Only stdout's own
+/// failure: a closed socket to the server is still an error the command reports.
+fn quiet_broken_pipe() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if is_stdout_broken_pipe(info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied())) {
+            std::process::exit(141);
+        }
+        before(info);
+    }));
+}
+
+/// The panic std's print macros raise when stdout's reader has gone.
+fn is_stdout_broken_pipe(msg: Option<&str>) -> bool {
+    msg.is_some_and(|m| m.starts_with("failed printing to stdout") && m.contains("Broken pipe"))
+}
+
 fn main() -> std::process::ExitCode {
     // As an account's login shell on the server's machine, or the build key's forced command
     // on the build host: only the byte bridge, before any other parsing.
@@ -349,6 +407,8 @@ fn main() -> std::process::ExitCode {
     if argv.len() == 2 && argv[1] == "build-bridge" {
         return bridge::bridge(std::path::Path::new(bridge::BUILD_HOST_SOCKET));
     }
+    // Output cut short (`gshank root-step | head`): stop quietly, as other tools do.
+    quiet_broken_pipe();
     // The full build identity; clap's `version` only takes literals, so the flag is
     // answered here, before parsing.
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
@@ -384,18 +444,23 @@ fn dispatch(cmd: Cmd) -> Result<ExitCode> {
         Cmd::List { project, limit } => list(project.as_deref(), limit),
         Cmd::Doctor => doctor(),
         Cmd::Release { project, commit, release, wait, timeout } => release_build(&project, &commit, &release, wait, timeout),
-        Cmd::Build { id, follow, save, cancel, timeout } => match id {
+        Cmd::Build { id, follow, save, cancel, timeout, limit, json } => match id {
             Some(id) if cancel => cancel_build(id),
             Some(id) if save.is_some() => save_build(id, save.as_deref().unwrap_or(std::path::Path::new(""))),
             Some(id) if follow => follow_build(id, timeout),
-            _ => show_build(id),
+            _ => show_build(id, limit, json),
         },
-        Cmd::Deploy { env, build, hotfix, timeout } => deploy(&env, build, hotfix, timeout),
-        Cmd::Deployment { id, poll, cancel, withdraw } => deployment(id, poll, cancel, withdraw),
+        Cmd::Deploy { env, build, hotfix, timeout, why } => deploy(&env, build, hotfix, timeout, &why),
+        Cmd::Deployment { id, poll, cancel, withdraw, limit, json } => deployment(id, poll, cancel, withdraw, limit, json),
         Cmd::RootStep { id: Some(id), lift_hold: true, .. } => lift_hold(id),
         Cmd::RootStep { id: Some(id), done: Some(note), .. } => close_root_step(id, &note),
-        Cmd::RootStep { id, project, host, commit, script, args, .. } => root_step(id, project, host, commit, script, args),
+        Cmd::RootStep { id: Some(id), withdraw: true, .. } => withdraw_root_step(id),
+        Cmd::RootStep { id, project, host, commit, script, args, after_deployment, why, open, .. } => {
+            root_step(id, project, host, commit, script, args, after_deployment, why, open)
+        }
         Cmd::DeployEvents { dry_run } => deploy_events::run(dry_run).map(|()| ExitCode::Ok),
+        #[cfg(gshank_reader)]
+        Cmd::Reader(c) => reader::run(c),
         Cmd::Project { action } => project_cmd(action),
         Cmd::Env { action } => env_cmd(action),
         Cmd::PasskeyCode => {
@@ -775,7 +840,7 @@ fn save_build(id: i64, dest: &std::path::Path) -> Result<ExitCode> {
     }
 }
 
-fn show_build(id: Option<i64>) -> Result<ExitCode> {
+fn show_build(id: Option<i64>, limit: u32, json: bool) -> Result<ExitCode> {
     match id {
         Some(id) => {
             let (code, b) = client::call("GET", &format!("/v1/builds/{id}"), None)?;
@@ -787,10 +852,14 @@ fn show_build(id: Option<i64>) -> Result<ExitCode> {
             Ok(print_build(&mut out, &b))
         }
         None => {
-            let list = match get_ok("build", "/v1/builds?limit=20", None)? {
+            let list = match get_ok("build", &format!("/v1/builds?limit={limit}"), None)? {
                 Ok(v) => v,
                 Err(c) => return Ok(c),
             };
+            if json {
+                println!("{}", client::json_line(&list));
+                return Ok(ExitCode::Ok);
+            }
             for b in list.as_array().into_iter().flatten() {
                 let verdict = match (b["state"].as_str(), b["ok"].as_bool()) {
                     (Some("finished"), Some(true)) => "built".to_string(),
@@ -846,6 +915,23 @@ fn print_build_as(out: &mut dyn std::io::Write, b: &serde_json::Value, log: bool
                 let _ = writeln!(out, "  {}  {}  ({} bytes)", client::line(&f["sha256"]), client::line(&f["path"]), f["size"]);
             }
         }
+        // What defines passing: the check steps and the scripts they run, as one hash.
+        if b["check_fp"].is_string() {
+            let _ = writeln!(out, "checks {}  (the check steps and the scripts they run)", client::line(&b["check_fp"]));
+        }
+        // The project's own check steps as the build ran them.
+        if let Some(runs) = b["checks"].as_array() {
+            for r in runs {
+                let _ = writeln!(out, "  {}: {}", client::line(&r["step"]), client::line(&r["result"]));
+            }
+        }
+        // Root's signed build line, as this server checked it when the build came back (a
+        // check is recorded exactly when a line came).
+        let _ = match b["line_check"].as_str() {
+            Some(c) if c.starts_with("verified ") => writeln!(out, "build line: {}", client::line_str(c)),
+            Some(c) => writeln!(out, "build line: present, {}", client::line_str(c)),
+            None => writeln!(out, "build line: none"),
+        };
         // The [deploy] lines the release declared are the repo's words, not the server's
         // findings: under a fence like the build log, each line through client::show.
         let mut declared: Vec<String> = vec![];
@@ -867,7 +953,7 @@ fn print_build_as(out: &mut dyn std::io::Write, b: &serde_json::Value, log: bool
             }
             let _ = writeln!(out, ">>>END UNTRUSTED RELEASE NOTES");
         }
-        let _ = writeln!(out, "Deploy it with: gshank deploy <env> --build {}", b["id"]);
+        let _ = writeln!(out, "Deploy it with: gshank deploy <env> --build {} --why \"<what it does, in one sentence>\"", b["id"]);
     }
     if log {
         let _ = writeln!(out, "<<<UNTRUSTED BUILD LOG");
@@ -881,8 +967,14 @@ fn print_build_as(out: &mut dyn std::io::Write, b: &serde_json::Value, log: bool
     if ok { ExitCode::Ok } else { ExitCode::Failed }
 }
 
-fn deploy(env: &str, build: i64, hotfix: bool, timeout: u64) -> Result<ExitCode> {
-    let body = serde_json::json!({ "env": env, "build": build, "hotfix": hotfix });
+/// A `--why`: a sentence, so a blank one (an unset variable, say) is refused here, not shown
+/// as "gave no summary". The server checks its length and characters.
+fn sentence(s: &str) -> std::result::Result<String, String> {
+    if s.trim().is_empty() { Err("give one sentence of what it does".into()) } else { Ok(s.to_string()) }
+}
+
+fn deploy(env: &str, build: i64, hotfix: bool, timeout: u64, why: &str) -> Result<ExitCode> {
+    let body = serde_json::json!({ "env": env, "build": build, "hotfix": hotfix, "why": why });
     let (code, v) = client::call("POST", "/v1/deployments", Some(&body))?;
     if code != 202 {
         eprintln!("gshank deploy: refused: {}", client::line(&v["error"]));
@@ -931,20 +1023,62 @@ fn close_root_step(id: i64, note: &str) -> Result<ExitCode> {
     Ok(ExitCode::Ok)
 }
 
-fn root_step(id: Option<i64>, project: Option<String>, host: Option<String>, commit: Option<String>, script: Option<String>, args: Vec<String>) -> Result<ExitCode> {
-    if let (Some(project), Some(host), Some(commit), Some(script)) = (project, host, commit, script) {
-        let body = serde_json::json!({ "project": project, "host": host, "commit": commit, "script": script, "args": args });
+fn withdraw_root_step(id: i64) -> Result<ExitCode> {
+    let (code, v) = client::call("POST", &format!("/v1/root-steps/{id}/withdraw"), None)?;
+    if code != 200 {
+        eprintln!("gshank root-step: refused: {}", client::line(&v["error"]));
+        return Ok(ExitCode::Refused);
+    }
+    println!("{}", client::line(&v["message"]));
+    Ok(ExitCode::Ok)
+}
+
+#[allow(clippy::too_many_arguments)] // each is a distinct option of the command
+fn root_step(
+    id: Option<i64>,
+    project: Option<String>,
+    host: Option<String>,
+    commit: Option<String>,
+    script: Option<String>,
+    args: Vec<String>,
+    after: Option<i64>,
+    why: Option<String>,
+    open: bool,
+) -> Result<ExitCode> {
+    if let (Some(project), Some(host), Some(commit), Some(script)) = (project, host.clone(), commit, script) {
+        let mut body = serde_json::json!({ "project": project, "host": host, "commit": commit, "script": script, "args": args });
+        if let Some(n) = after {
+            body["after_deployment"] = n.into();
+        }
+        if let Some(w) = why {
+            body["why"] = w.into();
+        }
         let (code, v) = client::call("POST", "/v1/root-steps", Some(&body))?;
         if code != 202 {
             eprintln!("gshank root-step: refused: {}", client::line(&v["error"]));
             return Ok(ExitCode::Refused);
         }
-        println!("{}", client::line(&v["message"]));
+        // Its own lines: the second says, word for word, what will run as root. `show` still strips
+        // control and direction characters, and every value in it is checked by the server.
+        println!("{}", client::show(&v["message"]));
         return Ok(ExitCode::PendingApproval);
     }
     let path = match id {
         Some(id) => format!("/v1/root-steps/{id}"),
-        None => "/v1/root-steps?limit=20".into(),
+        None => {
+            let mut p = "/v1/root-steps?limit=20".to_string();
+            if let Some(h) = &host {
+                if !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+                    eprintln!("gshank root-step: refused: '{h}' isn't a host name");
+                    return Ok(ExitCode::Refused);
+                }
+                p.push_str(&format!("&host={h}"));
+            }
+            if open {
+                p.push_str("&open=true");
+            }
+            p
+        }
     };
     let v = match get_ok("root-step", &path, None)? {
         Ok(v) => v,
@@ -963,7 +1097,9 @@ fn root_step(id: Option<i64>, project: Option<String>, host: Option<String>, com
         );
     }
     // One step: also what it runs, so a second session can check it against the asker's.
-    if let [r] = list.as_slice() {
+    // One step asked for by its id: also what it runs. A list stays one line a step, even of one,
+    // so a reader that parses it doesn't meet a line it can't place.
+    if let (Some(_), [r]) = (id, list.as_slice()) {
         // The server stores args as JSON text; an array is taken as it is.
         let parsed = r["args"].as_str().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
         let args = match parsed.as_ref().unwrap_or(&r["args"]) {
@@ -971,6 +1107,12 @@ fn root_step(id: Option<i64>, project: Option<String>, host: Option<String>, com
             other => client::line(other),
         };
         println!("       commit {}  args [{args}]", client::line(&r["commit"]));
+        if let Some(n) = r["after_deployment"].as_i64() {
+            println!("       after deployment {n}");
+        }
+        if r["why"].is_string() {
+            println!("       why: {}", client::line(&r["why"]));
+        }
     }
     Ok(ExitCode::Ok)
 }
@@ -987,16 +1129,21 @@ fn shown_root_message(r: &serde_json::Value) -> serde_json::Value {
         Some("run") => serde_json::Value::from("marked as run on its host"),
         Some("superseded") => serde_json::Value::from(format!("no longer waits on its host: step {} reached it after (this one was run, declined or replaced)", r["replaced_by"])),
         Some("window_closed") => serde_json::Value::from("its window has closed; the host refuses it now"),
+        Some("failed_on_host" | "declined_on_host") if r["done_note"].is_string() => r["done_note"].clone(),
         _ => r["message"].clone(),
     }
 }
 
-fn deployment(id: Option<i64>, poll: bool, cancel: bool, withdraw: bool) -> Result<ExitCode> {
+fn deployment(id: Option<i64>, poll: bool, cancel: bool, withdraw: bool, limit: u32, json: bool) -> Result<ExitCode> {
     let Some(id) = id else {
-        let list = match get_ok("deployment", "/v1/deployments?limit=20", None)? {
+        let list = match get_ok("deployment", &format!("/v1/deployments?limit={limit}"), None)? {
             Ok(v) => v,
             Err(c) => return Ok(c),
         };
+        if json {
+            println!("{}", client::json_line(&list));
+            return Ok(ExitCode::Ok);
+        }
         for d in list.as_array().into_iter().flatten() {
             println!(
                 "{:>5}  {:<14} {:<12} {:<16} {}",
@@ -1823,6 +1970,14 @@ fn doctor_caches(store: &Store) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_stdouts_broken_pipe_is_quiet() {
+        assert!(is_stdout_broken_pipe(Some("failed printing to stdout: Broken pipe (os error 32)")));
+        assert!(!is_stdout_broken_pipe(Some("failed printing to stdout: No space left on device (os error 28)")));
+        assert!(!is_stdout_broken_pipe(Some("the server's socket: Broken pipe (os error 32)")));
+        assert!(!is_stdout_broken_pipe(None));
+    }
     #[test]
     fn a_deploy_held_for_apply_root_is_named_for_what_it_waits_for() {
         let held = serde_json::json!({ "state": "running", "outcome": null, "message": "waiting for you on web1 (seq 7): run sudo /services/greenshank-receive/bin/gshank-apply-root prod" });

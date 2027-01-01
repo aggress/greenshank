@@ -96,6 +96,7 @@ esac
         run_dir: root.join("run"),
         root_requests: false,
         sealing: root.join("sealing"),
+        root_steps_done: root.join("root-steps/done.json"),
         seal_here: Some(gshank_receive::serve::SealHere {
             owner: gshank_receive::seal::Owner { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } },
             sealed: root.join("sealed"),
@@ -448,6 +449,7 @@ fn clone_paths(p: &Paths) -> Paths {
         run_dir: p.run_dir.clone(),
         root_requests: p.root_requests,
         sealing: p.sealing.clone(),
+        root_steps_done: p.root_steps_done.clone(),
         seal_here: p.seal_here.clone(),
     }
 }

@@ -113,6 +113,7 @@ fn world(with_key: bool) -> World {
         toolchain: p("toolchain"),
         artifacts: p("artifacts"),
         deny: None,
+        nextest: None,
         fetch_hosts: vec![],
         fetch_max_mb: 200,
         fetch_keys: BTreeMap::new(),

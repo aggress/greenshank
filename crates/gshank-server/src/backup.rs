@@ -486,6 +486,7 @@ fn rehearse_here(generation: &Path, scratch: &Path) -> Result<Rehearsed> {
     }
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: socket.clone(),
         db,

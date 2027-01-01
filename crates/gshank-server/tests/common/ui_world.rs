@@ -302,6 +302,8 @@ pub fn world(cfg: Cfg) -> World {
             db::withdraw(&c, w, "agent", now_ms() - 3_600_000).unwrap();
         }
         let wait = db::new_deployment(&c, "prod-hello", &b2r, false, "waiting_approval", "alice", now_ms()).unwrap();
+        // The release's one sentence, as long as a real one gets.
+        db::set_deployment_why(&c, wait, "Shows the delivery date on every receipt, and fixes the refund total for orders returned in part").unwrap();
         let wait2 = cfg.gate_least.then(|| db::new_deployment(&c, "prod2-hello", &b2r, false, "waiting_approval", "alice", now_ms()).unwrap());
         let root = cfg.root_step.map(|kind| {
             let (project, commit) = match kind {
@@ -331,11 +333,18 @@ pub fn world(cfg: Cfg) -> World {
                 .unwrap();
             }
             let made = now_ms() - 600_000;
-            let (id, _) = db::new_root_step(&c, project, "build1", &commit, ROOT_SCRIPT, &ROOT_ARGS.join(" "), "auth", made, |id| {
+            let (id, _) = db::new_root_step(&c, project, "build1", &commit, ROOT_SCRIPT, &ROOT_ARGS.join(" "), "api", made, |id| {
                 root_statement(id, project, &commit, ROOT_SCRIPT, ROOT_ARGS, made)
             })
             .unwrap()
             .unwrap();
+            if kind == RootStepCfg::Look {
+                c.execute(
+                    "UPDATE root_steps SET why = ?1 WHERE id = ?2",
+                    rusqlite::params!["Gives the shop's service its own user and folder, and opens its port to the house network only", id],
+                )
+                .unwrap();
+            }
             id
         });
         // The flow world's project is fetched from its own repo, so the bundle can be made.
@@ -365,6 +374,7 @@ pub fn world(cfg: Cfg) -> World {
     let cli = d.path().join("cli.sock");
     let config = Config {
         root_steps: Default::default(),
+        build_reads: None,
         mesh: None,
         socket: cli.clone(),
         db: d.path().join("g.db"),
@@ -381,6 +391,7 @@ pub fn world(cfg: Cfg) -> World {
             poll_minutes: None,
             cargo_deny: None,
             deny_config: None,
+            cargo_nextest: None,
             fetch_hosts: vec![],
             fetch_max_mb: 200,
             fetch_keys: BTreeMap::new(),
@@ -401,6 +412,8 @@ pub fn world(cfg: Cfg) -> World {
             approver: "alice".into(),
             house_apps: Some(apps_list(&d)),
             theme_dir: std::env::var_os("GSHANK_UI_KIT").map(Into::into),
+            house_kit: None,
+            theme_names: Default::default(),
             every_session_projects: vec!["notes".into(), "greenshank".into()],
         }),
         users: BTreeMap::from([("alice".to_string(), Role::Owner.into())]),

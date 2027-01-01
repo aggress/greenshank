@@ -27,6 +27,7 @@ fn main() {
         run_dir: PathBuf::from("/run/gshank-apply"),
         root_requests: true,
         sealing: root.join("sealing"),
+        root_steps_done: gshank_receive::rootstep::done_file(&root),
         seal_here: None,
     };
     // Over ssh, the command is what the build host asked for; locally (sudo -u, or the metrics

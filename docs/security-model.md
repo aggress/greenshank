@@ -74,7 +74,16 @@ approve.
 **An attacker who compromises the receiver's account on a target** can refuse or delay, and
 can bring back an approved but not yet applied root change within its 24 hours, which the
 owner would still see and confirm. They can't install root files, make a unit run as root,
-or skip the check after install.
+or skip the check after install. For a gated env they can't switch it back to an older
+release, start one again, restore a snapshot, or stop and start the app at will: the root
+helper accepts a deploy's verbs (root files included) from that account only from inside the
+env's own deploy unit, for that deploy's releases, and starts only the release root sealed
+last, once, and only when it changes no root files (security audit 27 Dec, F1;
+`crates/gshank-receive/src/gate.rs`). Each receiver upgrade runs the operator's `seed-applied <env>`
+in its hold, so a release sealed before root kept that record can't be started either. They can still interrupt a deploy they started and leave
+the app stopped. An ungated env's seal checks no passkey, so there they can seal and run an
+older artifact under a new number. A module env's verbs were already limited by its own
+checks and records (docs/module-envs.md).
 
 ## Install paths
 

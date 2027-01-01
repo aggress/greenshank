@@ -15,12 +15,19 @@ pub mod demo;
 pub mod deploy;
 pub mod download;
 pub mod fetchpolicy;
+pub mod line;
 pub mod lockfix;
 pub mod mesh;
 pub mod mesh_api;
 pub mod metrics;
 pub mod package;
 pub mod peer;
+// Skipped by rustfmt: the public tree has no ops/ file for it to find.
+#[cfg(gshank_reader)]
+#[rustfmt::skip]
+#[path = "../ops/reader.rs"]
+pub mod reader;
+pub mod seal;
 pub mod signed;
 pub mod web;
 pub mod webauthn_reg;

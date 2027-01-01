@@ -132,6 +132,17 @@ impl Lease {
     }
 }
 
+/// A step that ended by SIGKILL we didn't send: its own exit is 137 (a shell's 128 + 9; other
+/// signals come as 128 + n too, so `None` is rare), or cargo reports a compiler or test binary
+/// "(signal: 9, SIGKILL: kill)", or nextest a test "aborted with signal 9".
+/// Our timeout's kill and a lease that never admitted the step are told apart elsewhere.
+fn sigkilled(exit: Option<i32>, timed_out: bool, pool: bool, tail: &std::collections::VecDeque<String>) -> bool {
+    if timed_out || pool || exit == Some(0) {
+        return false;
+    }
+    matches!(exit, Some(137) | None) || tail.iter().any(|l| l.contains("SIGKILL: kill") || l.contains("aborted with signal 9"))
+}
+
 /// Set by `check` on the unit of a check queued from inside a lease (see `in_lease`).
 pub const NO_LEASE: &str = "GSHANK_NO_LEASE";
 
@@ -162,6 +173,10 @@ pub struct StepOutcome {
     pub fmt_files: Vec<String>,
     /// A failed deny step: the checks cargo-deny failed, with each one's first error line.
     pub deny_checks: Vec<(String, String)>,
+    /// The step, or a compiler or test it ran, was killed with SIGKILL and not by our own timeout:
+    /// what we know of why (a lease's memory size), so the summary says "killed, most likely for
+    /// memory" instead of "failed with exit code 137" or "0 errors".
+    pub killed: Option<String>,
 }
 
 impl StepOutcome {
@@ -426,6 +441,13 @@ pub fn run_step(n: usize, step: &Step, ctx: &StepContext<'_>, log_path: &Path) -
     if let Some(m) = &pool {
         c.line(&format!("gshank: {m}"));
     }
+    let killed = sigkilled(exit, timed_out, pool.is_some(), &c.tail).then(|| match lease {
+        Some(l) => format!("it ran in a {} memory lease ({}), and SIGKILL is what the kernel sends when a cgroup runs out of memory", l.mem, l.name),
+        None => "SIGKILL is what the kernel sends when memory runs out".to_string(),
+    });
+    if let Some(k) = &killed {
+        c.line(&format!("gshank: the step was killed (SIGKILL), most likely for memory: {k}"));
+    }
     let (fmt_files, deny_checks) = match &step.kind {
         // cargo fmt names files by absolute path; the worktree is gone once the run ends.
         StepKind::Fmt => (
@@ -448,6 +470,7 @@ pub fn run_step(n: usize, step: &Step, ctx: &StepContext<'_>, log_path: &Path) -
         tail: c.tail.iter().cloned().collect(),
         tests,
         spawn_error: pool,
+        killed,
         fmt_files,
         deny_checks,
     })
@@ -624,6 +647,22 @@ fn _assert_paths(_: PathBuf) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sigkill_we_didnt_send_reads_as_memory_but_our_timeout_and_the_pool_dont() {
+        let none = std::collections::VecDeque::new();
+        let cargo: std::collections::VecDeque<String> =
+            ["error: could not compile `x` (lib)", "Caused by: process didn't exit successfully: `rustc …` (signal: 9, SIGKILL: kill)"].map(String::from).into();
+        assert!(sigkilled(Some(137), false, false, &none));
+        assert!(sigkilled(None, false, false, &none));
+        assert!(sigkilled(Some(101), false, false, &cargo));
+        let nextest: std::collections::VecDeque<String> = ["        SIGKILL [   0.024s] (1/1) k dies", "(test aborted with signal 9: SIGKILL)"].map(String::from).into();
+        assert!(sigkilled(Some(100), false, false, &nextest), "nextest's own words");
+        assert!(!sigkilled(Some(101), false, false, &none));
+        assert!(!sigkilled(None, true, false, &none), "our own timeout");
+        assert!(!sigkilled(Some(137), false, true, &none), "the pool never admitted it");
+        assert!(!sigkilled(Some(0), false, false, &cargo));
+    }
+
     #[test]
     fn a_junit_report_that_is_a_link_is_not_read() {
         let t = tempfile::tempdir().unwrap();
